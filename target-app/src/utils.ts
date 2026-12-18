@@ -26,7 +26,7 @@ export function normalizeCoupon(code: string | null | undefined): string {
 
 export function parsePositiveInt(raw: string): number {
   const value = parseInt(raw);
-  if (isNaN(value) || value <= 0) {
+  if (Number.isNaN(value) || value <= 0) {
     return 0;
   }
   return value;
