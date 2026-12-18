@@ -31,3 +31,8 @@ export function parsePositiveInt(raw: string): number {
   }
   return value;
 }
+
+export function parseOptionalQuantity(raw: string): number {
+  const value = parseInt(raw);
+  return value > 0 ? value : 0;
+}
