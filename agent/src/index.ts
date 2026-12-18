@@ -153,6 +153,71 @@ function object(value: unknown): value is JsonObject {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+export async function dispatchWithinLimit<T>(
+  candidates: readonly T[],
+  maxIssues: number,
+  dispatch: (candidate: T) => Promise<boolean>,
+): Promise<void> {
+  let dispatched = 0;
+  for (const candidate of candidates) {
+    if (dispatched >= maxIssues) break;
+    if (await dispatch(candidate)) dispatched += 1;
+  }
+}
+
+export type IssueEligibilityDecision =
+  | {
+      readonly kind: "skip";
+      readonly reason: "terminal" | "approval_pending" | "failed_without_checkpoint";
+      readonly approvalIds: readonly string[];
+    }
+  | { readonly kind: "approval"; readonly metadata: JsonObject }
+  | { readonly kind: "resume" | "fresh" | "continue" };
+
+export function evaluateIssueEligibility(
+  issueKey: string,
+  previous: WorkflowRunRecord | undefined,
+  approval?: HumanApprovalRequest,
+): IssueEligibilityDecision {
+  if (previous !== undefined && isTerminalWorkflowRecord(previous)) {
+    return { kind: "skip", reason: "terminal", approvalIds: [] };
+  }
+
+  if (previous?.status === "waiting") {
+    const requests = workflowRunApprovalRequests(previous);
+    const decision = approval?.issueKey === issueKey ? approval : undefined;
+    if (decision === undefined || requests.length === 0) {
+      return {
+        kind: "skip",
+        reason: "approval_pending",
+        approvalIds: requests.map((request) => request.approvalId),
+      };
+    }
+    return {
+      kind: "approval",
+      metadata: {
+        workflowApprovals: {
+          human_approval: {
+            approved: decision.approved,
+            approvedBy: "human-operator",
+            ...(decision.approved ? {} : { reason: "Rejected by human operator." }),
+          },
+        },
+      },
+    };
+  }
+
+  if (previous?.status === "failed") {
+    const hasRunningMarker = object(previous.metadata) &&
+      typeof previous.metadata[WORKFLOW_CHECKPOINT_RUNNING_METADATA_KEY] === "string";
+    return hasRunningMarker
+      ? { kind: "resume" }
+      : { kind: "skip", reason: "failed_without_checkpoint", approvalIds: [] };
+  }
+
+  return previous === undefined ? { kind: "fresh" } : { kind: "continue" };
+}
+
 async function loadLogEntries(runsDirectory: string): Promise<JsonObject[]> {
   const entries: JsonObject[] = [];
   let files: string[];
@@ -207,7 +272,7 @@ async function runNightgate(
   });
 
   try {
-    const { services, issues } = config.dryRun
+    const { services, issues, discoveredCount } = config.dryRun
       ? {
           services: createDryRunServices(),
           issues: [{
@@ -220,11 +285,11 @@ async function runNightgate(
             attempts: 0,
             updatedAt: new Date().toISOString(),
           }],
+          discoveredCount: 1,
         }
       : await createProductionServices(config, {
           repoRoot: root,
           dryRun: false,
-          maxIssues: config.maxIssues,
           submitDraftPr: config.submitDraftPr,
           ...(config.submitDraftPr &&
             config.githubToken !== undefined &&
@@ -251,60 +316,44 @@ async function runNightgate(
       state: "RUN_STARTED",
       evidence: {
         dryRun: config.dryRun,
-        discoveredCount: issues.length,
+        discoveredCount,
+        eligibleIssueCount: issues.length,
         issueKeys: issues.map((issue) => issue.key),
       },
     });
 
     let approvalHandled = false;
-    for (const issue of issues) {
+    await dispatchWithinLimit(issues, config.maxIssues, async (issue) => {
       const threadId = issueThreadId(issue.key);
       const previous = (await store.listByThread(threadId, { limit: 1 }))[0];
-      if (previous !== undefined && isTerminalWorkflowRecord(previous)) {
-        await writeExecutionLog(summaryLogPath, {
-          runId: summaryRunId,
-          issueKey: issue.key,
-          state: "ISSUE_SKIPPED",
-          evidence: { reason: "Issue already has a terminal persisted result." },
-        });
-        continue;
-      }
-
-      let metadata: JsonObject | undefined;
-      if (previous?.status === "waiting") {
-        const requests = workflowRunApprovalRequests(previous);
-        const decision = approval?.issueKey === issue.key ? approval : undefined;
-        if (decision === undefined || requests.length === 0) {
+      const eligibility = evaluateIssueEligibility(issue.key, previous, approval);
+      if (eligibility.kind === "skip") {
+        if (eligibility.reason === "approval_pending") {
           await writeExecutionLog(summaryLogPath, {
             runId: summaryRunId,
             issueKey: issue.key,
             state: "APPROVAL_PENDING",
-            evidence: { approvalIds: requests.map((request) => request.approvalId) },
+            evidence: { approvalIds: [...eligibility.approvalIds] },
           });
-          continue;
-        }
-        metadata = {
-          workflowApprovals: {
-            human_approval: {
-              approved: decision.approved,
-              approvedBy: "human-operator",
-              ...(decision.approved ? {} : { reason: "Rejected by human operator." }),
-            },
-          },
-        };
-        approvalHandled = true;
-      } else if (previous?.status === "failed") {
-        const hasRunningMarker = object(previous.metadata) &&
-          typeof previous.metadata[WORKFLOW_CHECKPOINT_RUNNING_METADATA_KEY] === "string";
-        if (!hasRunningMarker) {
+        } else {
           await writeExecutionLog(summaryLogPath, {
             runId: summaryRunId,
             issueKey: issue.key,
             state: "ISSUE_SKIPPED",
-            evidence: { reason: "Persisted workflow failed without an interrupted-step checkpoint." },
+            evidence: {
+              reason: eligibility.reason === "terminal"
+                ? "Issue already has a terminal persisted result."
+                : "Persisted workflow failed without an interrupted-step checkpoint.",
+            },
           });
-          continue;
         }
+        return false;
+      }
+
+      const metadata = eligibility.kind === "approval" ? eligibility.metadata : undefined;
+      if (eligibility.kind === "approval") {
+        approvalHandled = true;
+      } else if (eligibility.kind === "resume" && previous !== undefined) {
         await writeExecutionLog(summaryLogPath, {
           runId: summaryRunId,
           issueKey: issue.key,
@@ -408,7 +457,8 @@ async function runNightgate(
           ? result.verificationOutcome
           : "MISSING_ANALYSIS",
       });
-    }
+      return true;
+    });
 
     if (approval !== undefined && !approvalHandled) {
       throw new Error(`No persisted approval request was found for issue ${approval.issueKey}.`);
@@ -416,7 +466,7 @@ async function runNightgate(
     const records: WorkflowRunRecord[] = await store.list();
     const logEntries = await loadLogEntries(runsDirectory);
     await writeMorningReport(records, path.join(runsDirectory, "morning-report.md"), logEntries);
-    console.log(`NightGate ${config.dryRun ? "dry-run" : "run"} complete. Issues discovered: ${issues.length}.`);
+    console.log(`NightGate ${config.dryRun ? "dry-run" : "run"} complete. Issues discovered: ${discoveredCount}.`);
     console.log(`Morning report: ${path.join(runsDirectory, "morning-report.md")}`);
   } finally {
     store.close();

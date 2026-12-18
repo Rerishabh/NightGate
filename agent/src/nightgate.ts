@@ -635,7 +635,6 @@ function issueRelativePath(issue: DebtIssue): string | undefined {
 export interface ProductionServiceOptions {
   readonly repoRoot: string;
   readonly dryRun: boolean;
-  readonly maxIssues?: number;
   readonly github?: GitHubConfig;
   readonly submitDraftPr?: boolean;
   readonly sonarPollTimeoutMs?: number;
@@ -646,12 +645,14 @@ export interface ProductionServiceOptions {
 export async function createProductionServices(
   config: SonarConfig,
   options: ProductionServiceOptions,
-): Promise<{ services: NightgateServices; issues: DebtIssue[] }> {
-  const issues = options.dryRun
+): Promise<{ services: NightgateServices; issues: DebtIssue[]; discoveredCount: number }> {
+  const discoveredIssues = options.dryRun
     ? [createDryRunIssue()]
     : await fetchOpenIssues(config);
-  const limitedIssues = issues.slice(0, Math.max(1, options.maxIssues ?? 5));
-  const issuesByKey = new Map(limitedIssues.map((issue) => [issue.key, issue]));
+  const issues = discoveredIssues.filter(
+    (issue) => issueRelativePath(issue) !== undefined && issue.severity !== "INFO",
+  );
+  const issuesByKey = new Map(issues.map((issue) => [issue.key, issue]));
   const targetAppRoot = path.join(options.repoRoot, "target-app");
 
   const services: NightgateServices = {
@@ -914,7 +915,7 @@ export async function createProductionServices(
       };
     },
   };
-  return { services, issues: limitedIssues };
+  return { services, issues, discoveredCount: discoveredIssues.length };
 }
 
 function parseIssue(value: unknown): DebtIssue {

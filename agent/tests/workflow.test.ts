@@ -1,8 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  type JsonObject,
+  WORKFLOW_CHECKPOINT_RUNNING_METADATA_KEY,
+  type WorkflowRunRecord,
+} from "@future-agi/omega-core";
+import { dispatchWithinLimit, evaluateIssueEligibility } from "../src/index.ts";
+import {
   createDryRunServices,
   createNightgateWorkflow,
+  createProductionServices,
   gateTirionPatchResult,
   isTerminalWorkflowRecord,
   issueThreadId,
@@ -57,6 +64,238 @@ test("terminal persisted issue runs are not eligible for processing again", () =
     status: "succeeded",
     run: { status: "succeeded", output: { finalState: "DRY_RUN" } },
   }), true);
+});
+
+test("discovery filters unsafe and informational issues before one-issue dispatch", async () => {
+  const originalFetch = globalThis.fetch;
+  const discovered = [
+    {
+      key: "outside-worker",
+      rule: "typescript:S1",
+      severity: "MAJOR",
+      component: "project:agent/src/worker.ts",
+      message: "Outside the remediation scope",
+    },
+    {
+      key: "traversal",
+      rule: "typescript:S2",
+      severity: "MAJOR",
+      component: "project:target-app/src/../agent/src/worker.ts",
+      message: "Traversal component",
+    },
+    {
+      key: "absolute",
+      rule: "typescript:S3",
+      severity: "MAJOR",
+      component: "project:/target-app/src/absolute.ts",
+      message: "Absolute component",
+    },
+    {
+      key: "informational",
+      rule: "typescript:S4",
+      severity: "INFO",
+      component: "project:target-app/src/info.ts",
+      message: "Informational issue",
+    },
+    {
+      key: "target-first",
+      rule: "typescript:S5",
+      severity: "MAJOR",
+      component: "project:target-app/src/first.ts",
+      message: "First eligible target issue",
+    },
+    {
+      key: "target-second",
+      rule: "typescript:S6",
+      severity: "CRITICAL",
+      component: "project:target-app/src/second.ts",
+      message: "Second eligible target issue",
+    },
+  ];
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    issues: discovered,
+    paging: { total: discovered.length },
+  }), { status: 200, headers: { "content-type": "application/json" } });
+
+  try {
+    const result = await createProductionServices({
+      hostUrl: "https://sonarcloud.io",
+      organization: "fixture-org",
+      projectKey: "project",
+      token: "fixture-token",
+    }, {
+      repoRoot: os.tmpdir(),
+      dryRun: false,
+    });
+
+    assert.equal(result.discoveredCount, discovered.length);
+    assert.deepEqual(result.issues.map((issue) => issue.key), ["target-first", "target-second"]);
+
+    const dispatched: string[] = [];
+    await dispatchWithinLimit(result.issues, 1, async (issue) => {
+      dispatched.push(issue.key);
+      return true;
+    });
+    assert.deepEqual(dispatched, ["target-first"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("issue eligibility skips persisted records and resumes interrupted checkpoints within dispatch limits", async () => {
+  const timestamp = "2026-12-19T00:00:00.000Z";
+  const workflow = createNightgateWorkflow(createDryRunServices()).workflow;
+  const makeRecord = (
+    id: string,
+    status: WorkflowRunRecord["status"],
+    output: JsonObject,
+    details: {
+      readonly metadata?: JsonObject;
+      readonly checkpoint?: WorkflowRunRecord["run"]["checkpoints"][number];
+    } = {},
+  ): WorkflowRunRecord => ({
+    id,
+    workflowId: "fixture-workflow",
+    traceId: `${id}-trace`,
+    status,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+    startedAt: timestamp,
+    endedAt: timestamp,
+    workflow,
+    input: { input: { issueKey: id } },
+    run: {
+      id,
+      workflowId: "fixture-workflow",
+      traceId: `${id}-trace`,
+      status,
+      startedAt: timestamp,
+      endedAt: timestamp,
+      supersteps: 1,
+      output,
+      steps: [],
+      checkpoints: details.checkpoint === undefined ? [] : [details.checkpoint],
+    },
+    streamEvents: [],
+    ...(details.metadata === undefined ? {} : { metadata: details.metadata }),
+  });
+  const terminalFailure = makeRecord(
+    "terminal-failed",
+    "succeeded",
+    { finalState: "FAILED" },
+  );
+  const failedWithoutCheckpoint = makeRecord("failed-without-checkpoint", "failed", {});
+  const pendingApprovalRecord = makeRecord("pending-approval", "waiting", {}, {
+    checkpoint: {
+      id: "approval-checkpoint",
+      phase: "waiting",
+      superstep: 1,
+      createdAt: timestamp,
+      completedNodeIds: [],
+      scheduledNodeIds: [],
+      matchedEdgeIds: [],
+      nextNodeIds: ["ready_for_approval"],
+      state: {
+        steps: [{
+          nodeId: "ready_for_approval",
+          status: "waiting",
+          superstep: 1,
+          waiting: {
+            kind: "approval",
+            nodeId: "ready_for_approval",
+            approvalId: "human_approval",
+            reason: "Human review required.",
+          },
+        }],
+      },
+    },
+  });
+  const interruptedRecord = makeRecord(
+    "interrupted",
+    "failed",
+    {},
+    {
+      metadata: { [WORKFLOW_CHECKPOINT_RUNNING_METADATA_KEY]: "patch_with_tirion" },
+      checkpoint: {
+        id: "saved-checkpoint",
+        phase: "failed",
+        superstep: 1,
+        createdAt: timestamp,
+        completedNodeIds: [],
+        scheduledNodeIds: [],
+        matchedEdgeIds: [],
+        nextNodeIds: [],
+        state: {},
+      },
+    },
+  );
+  const candidates: Array<{ key: string; previous: WorkflowRunRecord | undefined }> = [
+    { key: "terminal-failed", previous: terminalFailure },
+    { key: "failed-without-checkpoint", previous: failedWithoutCheckpoint },
+    { key: "pending-approval", previous: pendingApprovalRecord },
+    { key: "interrupted", previous: interruptedRecord },
+    { key: "fresh", previous: undefined },
+  ];
+  const dispatched: string[] = [];
+  let resumedRecord: WorkflowRunRecord | undefined;
+
+  await dispatchWithinLimit(candidates, 1, async (candidate) => {
+    const eligibility = evaluateIssueEligibility(candidate.key, candidate.previous);
+    if (eligibility.kind === "skip") return false;
+    if (eligibility.kind === "resume") resumedRecord = candidate.previous;
+    dispatched.push(candidate.key);
+    return true;
+  });
+
+  assert.equal(evaluateIssueEligibility("terminal-failed", terminalFailure).kind, "skip");
+  const failedWithoutCheckpointDecision = evaluateIssueEligibility(
+    "failed-without-checkpoint",
+    failedWithoutCheckpoint,
+  );
+  assert.equal(failedWithoutCheckpointDecision.kind, "skip");
+  if (failedWithoutCheckpointDecision.kind === "skip") {
+    assert.equal(failedWithoutCheckpointDecision.reason, "failed_without_checkpoint");
+  }
+  const pending = evaluateIssueEligibility("pending-approval", pendingApprovalRecord);
+  assert.equal(pending.kind, "skip");
+  if (pending.kind === "skip") {
+    assert.equal(pending.reason, "approval_pending");
+    assert.deepEqual(pending.approvalIds, ["human_approval"]);
+  }
+  assert.equal(evaluateIssueEligibility("interrupted", interruptedRecord).kind, "resume");
+  const approvalDecision = evaluateIssueEligibility(
+    "pending-approval",
+    pendingApprovalRecord,
+    { issueKey: "pending-approval", approved: true },
+  );
+  assert.deepEqual(approvalDecision, {
+    kind: "approval",
+    metadata: {
+      workflowApprovals: {
+        human_approval: {
+          approved: true,
+          approvedBy: "human-operator",
+        },
+      },
+    },
+  });
+
+  assert.deepEqual(dispatched, ["interrupted"]);
+  assert.equal(resumedRecord, interruptedRecord);
+  assert.equal(interruptedRecord.run.checkpoints[0]?.id, "saved-checkpoint");
+  assert.equal(
+    interruptedRecord.metadata?.[WORKFLOW_CHECKPOINT_RUNNING_METADATA_KEY],
+    "patch_with_tirion",
+  );
+
+  const freshDispatched: string[] = [];
+  await dispatchWithinLimit([{ key: "fresh", previous: undefined }], 1, async (candidate) => {
+    const eligibility = evaluateIssueEligibility(candidate.key, candidate.previous);
+    if (eligibility.kind === "skip") return false;
+    freshDispatched.push(candidate.key);
+    return true;
+  });
+  assert.deepEqual(freshDispatched, ["fresh"]);
 });
 
 test("workflow advances to LOCAL_TESTS only with a valid receipt, scoped changes, and safe worktree", async () => {
