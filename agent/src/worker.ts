@@ -81,6 +81,7 @@ function buildPatchPrompt(issue: DebtIssue): string {
     `- Message: ${issue.message}`,
     ``,
     `Apply the fix directly to ${filePath} and keep existing behavior intact.`,
+    `Do NOT run linters, builds, or tests; the worker handles verification.`,
   ].join("\n");
 }
 
@@ -112,7 +113,7 @@ export async function runTirionInWorktree(
     "--format", "result-json",
     "--in-process",
     "--ephemeral",
-    "--max-model-requests", "1",
+    "--max-model-requests", "5",
   ];
 
   if (options.dryRun) {
@@ -133,9 +134,10 @@ export async function runTirionInWorktree(
     const stdoutChunks: string[] = [];
     const stderrChunks: string[] = [];
 
-    const child = spawn("tirion", args, {
+    const tirionBin = process.env.TIRION_BIN?.trim() || (process.platform === "win32" ? "C:\\Users\\risha\\AppData\\Local\\Programs\\tirion\\tirion.exe" : "tirion");
+    const child = spawn(tirionBin, args, {
       cwd: worktreePath,
-      shell: process.platform === "win32",
+      shell: false,
       windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
     });
