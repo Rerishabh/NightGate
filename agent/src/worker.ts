@@ -1,4 +1,4 @@
-﻿import { execFile, spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -88,7 +88,10 @@ function buildPatchPrompt(issue: DebtIssue): string {
 function killProcessTree(pid: number | undefined): void {
   if (!pid) return;
   if (process.platform === "win32") {
-    execFile("taskkill", ["/pid", String(pid), "/T", "/F"], {
+    const systemRoot = process.env.SystemRoot || "C:\\Windows";
+    const taskkillBin = path.join(systemRoot, "System32", "taskkill.exe");
+
+    execFile(taskkillBin, ["/pid", String(pid), "/T", "/F"], {
       windowsHide: true,
     });
   } else {
@@ -134,7 +137,13 @@ export async function runTirionInWorktree(
     const stdoutChunks: string[] = [];
     const stderrChunks: string[] = [];
 
-    const tirionBin = process.env.TIRION_BIN?.trim() || (process.platform === "win32" ? "C:\\Users\\risha\\AppData\\Local\\Programs\\tirion\\tirion.exe" : "tirion");
+    const tirionBin = process.env.TIRION_BIN?.trim();
+
+    if (!tirionBin || !path.isAbsolute(tirionBin)) {
+      throw new Error(
+        "TIRION_BIN must be set to an absolute path to the Tirion executable."
+      );
+    }
     const child = spawn(tirionBin, args, {
       cwd: worktreePath,
       shell: false,
