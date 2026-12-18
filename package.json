@@ -1,0 +1,23 @@
+{
+  "name": "nightgate",
+  "version": "1.0.0",
+  "description": "Autonomous AI-powered tech-debt remediation crew built for the **Night Shift** hackathon using **Omega**, **Tirion**, and **SonarQube Cloud**.",
+  "main": "index.js",
+  "scripts": {
+    "nightgate": "node --env-file=.env agent/src/index.ts",
+    "test": "npm --prefix target-app test && npm --prefix agent test",
+    "check": "npm --prefix agent run check"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Rerishabh/NightGate.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/Rerishabh/NightGate/issues"
+  },
+  "homepage": "https://github.com/Rerishabh/NightGate#readme"
+}
