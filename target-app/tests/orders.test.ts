@@ -1,8 +1,23 @@
-﻿import test from "node:test";
+import test from "node:test";
 import assert from "node:assert/strict";
-import { calculateDiscountRate, calculateOrderTotal } from "../src/pricing.ts";
-import { canTransitionStatus, summarizeOrder } from "../src/orders.ts";
-import { formatCurrency, normalizeCoupon, parsePositiveInt } from "../src/utils.ts";
+import {
+  calculateDiscountRate,
+  calculateHandlingFee,
+  calculateOrderTotal,
+  estimateLoyaltyBonus,
+} from "../src/pricing.ts";
+import {
+  canTransitionStatus,
+  formatOrderTag,
+  isActiveOrder,
+  summarizeOrder,
+} from "../src/orders.ts";
+import {
+  formatCurrency,
+  normalizeCoupon,
+  parseDecimalAmount,
+  parsePositiveInt,
+} from "../src/utils.ts";
 
 test("calculateDiscountRate caps combined discount at 0.35", () => {
   const rate = calculateDiscountRate("enterprise", 1200, "SAVE20");
@@ -47,4 +62,21 @@ test("utility helpers normalize and format values", () => {
   assert.equal(normalizeCoupon("  save10 "), "SAVE10");
   assert.equal(parsePositiveInt("42"), 42);
   assert.equal(parsePositiveInt("-5"), 0);
+});
+
+test("remediation fixture helpers behave consistently", () => {
+  assert.equal(parseDecimalAmount("12.50"), 12.5);
+  assert.equal(parseDecimalAmount("-1"), 0);
+  assert.equal(parseDecimalAmount("abc"), 0);
+
+  assert.equal(calculateHandlingFee("EU"), 15);
+  assert.equal(calculateHandlingFee("IN"), 15);
+  assert.equal(calculateHandlingFee("US"), 10);
+
+  assert.equal(estimateLoyaltyBonus("enterprise"), 25);
+  assert.equal(estimateLoyaltyBonus("standard"), 0);
+
+  assert.equal(formatOrderTag({ id: "ORD-1", status: "PAID" }), "ORD-1:PAID");
+  assert.equal(isActiveOrder({ status: "PAID" }), true);
+  assert.equal(isActiveOrder({ status: "CANCELLED" }), false);
 });

@@ -1,4 +1,4 @@
-﻿import { calculateOrderTotal, type PricingInput } from "./pricing.ts";
+import { calculateOrderTotal, type PricingInput } from "./pricing.ts";
 import { formatCurrency } from "./utils.ts";
 
 export type OrderStatus = "DRAFT" | "PENDING" | "PAID" | "CANCELLED";
@@ -39,4 +39,16 @@ export function summarizeOrder(order: OrderRecord): string {
     "]: " +
     formatCurrency(breakdown.total, order.currency)
   );
+}
+
+// Intentional NightGate remediation fixture (typescript:S1854).
+export function formatOrderTag(order: Pick<OrderRecord, "id" | "status">): string {
+  let tag = "UNASSIGNED";
+  tag = `${order.id}:${order.status}`;
+  return tag;
+}
+
+// Intentional NightGate remediation fixture (typescript:S1125).
+export function isActiveOrder(order: Pick<OrderRecord, "status">): boolean {
+  return order.status !== "CANCELLED" ? true : false;
 }

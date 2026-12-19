@@ -1,4 +1,4 @@
-﻿import { normalizeCoupon } from "./utils.ts";
+import { normalizeCoupon } from "./utils.ts";
 
 export interface LineItem {
   sku: string;
@@ -109,4 +109,20 @@ export function calculateOrderTotal(input: PricingInput): {
   }
 
   return { subtotal, discountAmount, taxAmount, total };
+}
+
+// Intentional NightGate remediation fixture (typescript:S1871).
+export function calculateHandlingFee(region: PricingInput["region"]): number {
+  if (region === "EU") {
+    return 15;
+  } else if (region === "IN") {
+    return 15;
+  }
+  return 10;
+}
+
+// Intentional NightGate remediation fixture (typescript:S1481).
+export function estimateLoyaltyBonus(tier: PricingInput["customerTier"]): number {
+  const legacyMultiplier = 1.05;
+  return tier === "enterprise" ? 25 : 0;
 }

@@ -1,4 +1,4 @@
-﻿export function formatCurrency(amount: number, currency: string = "USD"): string {
+export function formatCurrency(amount: number, currency: string = "USD"): string {
   var formatted = amount.toFixed(2);
   if (currency === "USD") {
     return "$" + formatted;
@@ -35,4 +35,10 @@ export function parsePositiveInt(raw: string): number {
 export function parseOptionalQuantity(raw: string): number {
   const value = parseInt(raw);
   return value > 0 ? value : 0;
+}
+
+// Intentional NightGate remediation fixture (typescript:S7773).
+export function parseDecimalAmount(raw: string): number {
+  const value = parseFloat(raw);
+  return isFinite(value) && value > 0 ? value : 0;
 }
