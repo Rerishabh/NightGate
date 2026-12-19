@@ -211,6 +211,43 @@ function repositoryRoot(): string {
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 }
 
+export function buildWorkflowCompletedEvidence(
+  runStatus: string,
+  result: JsonObject,
+  verification: JsonObject,
+): JsonObject {
+  const summary = runStatus === "waiting" ? verification : result;
+  return {
+    runStatus,
+    candidateVerified: summary.candidateVerified === true,
+    ...(typeof result.finalState === "string"
+      ? { finalState: result.finalState }
+      : {}),
+    pullRequestNumber: typeof summary.pullRequestNumber === "number"
+      ? summary.pullRequestNumber
+      : null,
+    pullRequestUrl: typeof summary.pullRequestUrl === "string"
+      ? summary.pullRequestUrl
+      : null,
+    pullRequestHeadSha: typeof summary.pullRequestHeadSha === "string"
+      ? summary.pullRequestHeadSha
+      : null,
+    candidateCommitSha: typeof summary.candidateCommitSha === "string"
+      ? summary.candidateCommitSha
+      : typeof summary.verifiedCandidateSha === "string"
+        ? summary.verifiedCandidateSha
+        : null,
+    analysisDate: typeof summary.analysisDate === "string"
+      ? summary.analysisDate
+      : null,
+    qualityGateStatus: typeof summary.qualityGateStatus === "string"
+      ? summary.qualityGateStatus
+      : null,
+    verificationOutcome: typeof summary.verificationOutcome === "string"
+      ? summary.verificationOutcome
+      : "MISSING_ANALYSIS",
+  };
+}
 function object(value: unknown): value is JsonObject {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -491,33 +528,13 @@ async function executeSinglePass(
           : "Verification step did not produce candidate-specific evidence.",
       },
     );
-    await recordRunEvent(runLogPath, runId, issue.key, "WORKFLOW_COMPLETED", {
-      runStatus: run.status,
-      ...(typeof result.finalState === "string"
-        ? { finalState: result.finalState }
-        : {}),
-      pullRequestNumber: typeof result.pullRequestNumber === "number"
-        ? result.pullRequestNumber
-        : null,
-      pullRequestUrl: typeof result.pullRequestUrl === "string"
-        ? result.pullRequestUrl
-        : null,
-      pullRequestHeadSha: typeof result.pullRequestHeadSha === "string"
-        ? result.pullRequestHeadSha
-        : null,
-      candidateCommitSha: typeof result.candidateCommitSha === "string"
-        ? result.candidateCommitSha
-        : null,
-      analysisDate: typeof result.analysisDate === "string"
-        ? result.analysisDate
-        : null,
-      qualityGateStatus: typeof result.qualityGateStatus === "string"
-        ? result.qualityGateStatus
-        : null,
-      verificationOutcome: typeof result.verificationOutcome === "string"
-        ? result.verificationOutcome
-        : "MISSING_ANALYSIS",
-    });
+    await recordRunEvent(
+      runLogPath,
+      runId,
+      issue.key,
+      "WORKFLOW_COMPLETED",
+      buildWorkflowCompletedEvidence(run.status, result, verification),
+    );
     processedCount += 1;
     return true;
   });

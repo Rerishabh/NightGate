@@ -5,7 +5,11 @@ import {
   WORKFLOW_CHECKPOINT_RUNNING_METADATA_KEY,
   type WorkflowRunRecord,
 } from "@future-agi/omega-core";
-import { dispatchWithinLimit, evaluateIssueEligibility } from "../src/index.ts";
+import {
+  buildWorkflowCompletedEvidence,
+  dispatchWithinLimit,
+  evaluateIssueEligibility,
+} from "../src/index.ts";
 import {
   createDryRunServices,
   createNightgateWorkflow,
@@ -646,5 +650,104 @@ test("only passing tests and exact PR/Sonar commit evidence can request human ap
         assert.equal(workflowData(run.output).candidateVerified, false, scenario.name);
       }
     }
+  });
+});
+
+test("waiting approval preserves verified PR/Sonar evidence in WORKFLOW_COMPLETED and morning report", async () => {
+  const candidateCommitSha = "c".repeat(40);
+  const waitingEvidence = buildWorkflowCompletedEvidence("waiting", {}, {
+    candidateVerified: true,
+    verifiedCandidateSha: candidateCommitSha,
+    pullRequestNumber: 4,
+    pullRequestUrl: "https://github.com/Rerishabh/NightGate/pull/4",
+    pullRequestHeadSha: candidateCommitSha,
+    analysisDate: "2026-12-19T13:06:21+0000",
+    qualityGateStatus: "OK",
+    verificationOutcome: "VERIFIED",
+  });
+  assert.deepEqual(waitingEvidence, {
+    runStatus: "waiting",
+    candidateVerified: true,
+    pullRequestNumber: 4,
+    pullRequestUrl: "https://github.com/Rerishabh/NightGate/pull/4",
+    pullRequestHeadSha: candidateCommitSha,
+    candidateCommitSha,
+    analysisDate: "2026-12-19T13:06:21+0000",
+    qualityGateStatus: "OK",
+    verificationOutcome: "VERIFIED",
+  });
+
+  const failedEvidence = buildWorkflowCompletedEvidence(
+    "failed",
+    { finalState: "FAILED", verificationOutcome: "MISSING_ANALYSIS" },
+    {},
+  );
+  assert.equal(failedEvidence.candidateVerified, false);
+  assert.equal(failedEvidence.finalState, "FAILED");
+  assert.equal(failedEvidence.verificationOutcome, "MISSING_ANALYSIS");
+
+  await withWorkflowCheckpointer("nightgate-waiting-report-", async ({ store, checkpointer }) => {
+    const issue = makeFixtureIssue({
+      key: "WAITING-VERIFIED-1",
+      message: "Waiting approval fixture.",
+    });
+    const services = makeMockServices(issue, {
+      async localTests() {
+        return { testsPassed: true, durationMs: 12, exitCode: 0, testSummary: "5 passed" };
+      },
+      async candidateCommit() {
+        return {
+          candidateCreated: true,
+          candidatePullRequestReady: true,
+          candidateCommitSha,
+          pullRequestNumber: 4,
+          pullRequestUrl: "https://github.com/Rerishabh/NightGate/pull/4",
+          pullRequestHeadSha: candidateCommitSha,
+        };
+      },
+      async sonarAnalysis() {
+        return {
+          pullRequestNumber: 4,
+          pullRequestUrl: "https://github.com/Rerishabh/NightGate/pull/4",
+          pullRequestHeadSha: candidateCommitSha,
+          candidateCommitSha,
+          analyzedCommitSha: candidateCommitSha,
+          analysisDate: "2026-12-19T13:06:21+0000",
+          qualityGateStatus: "OK",
+          verificationOutcome: "VERIFIED",
+          candidateEvidence: {
+            verified: true,
+            evidenceSource: "api/project_pull_requests/list",
+            pullRequestKey: "4",
+            candidateCommitSha,
+            analyzedCommitSha: candidateCommitSha,
+            analysisDate: "2026-12-19T13:06:21+0000",
+            qualityGateStatus: "OK",
+            verificationOutcome: "VERIFIED",
+          },
+        };
+      },
+    });
+    const run = await runNightgateWorkflow(
+      createNightgateWorkflow(services),
+      { issueKey: issue.key },
+      {
+        runId: "waiting-verified-run",
+        issueKey: issue.key,
+        threadId: issueThreadId(issue.key),
+        checkpointer,
+      },
+    );
+    assert.equal(run.status, "waiting");
+
+    const report = renderMorningReport(await store.list());
+    assert.match(report, /- Independently verified fixes: 1/);
+    assert.match(report, /- Pending human approvals: 1/);
+    assert.match(
+      report,
+      new RegExp(`\\| WAITING-VERIFIED-1 \\| WAITING \\| verified \\| ${candidateCommitSha} \\| 4 \\| ${candidateCommitSha} \\| VERIFIED \\|`),
+    );
+    assert.match(report, /\| WAITING-VERIFIED-1 \| Review the independently verified candidate before any merge\. \|/);
+    assert.match(report, /No candidate is automatically merged\./);
   });
 });

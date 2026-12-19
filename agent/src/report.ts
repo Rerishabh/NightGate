@@ -19,7 +19,11 @@ function numberField(value: unknown, key: string): number | undefined {
 }
 
 function outputOf(record: WorkflowRunRecord): Record<string, unknown> {
-  return workflowData(record.run.output);
+  const output = workflowData(record.run.output);
+  if (stringField(output, "finalState") !== undefined) return output;
+  const verifyStep = record.run.steps.find((step) => step.nodeId === "verify");
+  const verifyOutput = workflowData(verifyStep?.output);
+  return Object.keys(verifyOutput).length > 0 ? { ...verifyOutput, ...output } : output;
 }
 
 function issueKeyOf(record: WorkflowRunRecord): string {
