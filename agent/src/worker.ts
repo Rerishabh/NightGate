@@ -452,11 +452,14 @@ function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise<boole
       if (finished) return;
       finished = true;
       clearTimeout(timer);
+      child.removeListener("exit", onExit);
       child.removeListener("close", onClose);
       resolve(exited);
     };
+    const onExit = () => finish(true);
     const onClose = () => finish(true);
     const timer = setTimeout(() => finish(childHasExited(child)), timeoutMs);
+    child.once("exit", onExit);
     child.once("close", onClose);
     if (childHasExited(child)) finish(true);
   });
@@ -592,16 +595,7 @@ export async function runIndependentLocalTests(
       });
     }, timeoutMs);
 
-    child.stdout?.on("data", (chunk: Buffer) => {
-      stdout = `${stdout}${chunk.toString("utf8")}`.slice(-maxOutputLength);
-    });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderr = `${stderr}${chunk.toString("utf8")}`.slice(-maxOutputLength);
-    });
-    child.once("error", (error) => {
-      spawnError = error instanceof Error ? error.message : "Unable to start local tests.";
-    });
-    child.once("close", async (code, signal) => {
+    const finish = async (code: number | null, signal: NodeJS.Signals | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -637,6 +631,20 @@ export async function runIndependentLocalTests(
         testSummary,
         ...(failureReason === undefined ? {} : { failureReason }),
       });
+    };
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout = `${stdout}${chunk.toString("utf8")}`.slice(-maxOutputLength);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr = `${stderr}${chunk.toString("utf8")}`.slice(-maxOutputLength);
+    });
+    child.once("error", (error) => {
+      spawnError = error instanceof Error ? error.message : "Unable to start local tests.";
+      void finish(null, null);
+    });
+    child.once("close", (code, signal) => {
+      void finish(code, signal);
     });
   });
 }
@@ -818,14 +826,7 @@ export async function runTirionInWorktree(
       });
     }, timeoutMs);
 
-    child.stdout.on("data", (chunk: Buffer) => stdoutChunks.push(chunk.toString("utf8")));
-    child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk.toString("utf8")));
-
-    child.on("error", (err) => {
-      spawnErrorCode = "code" in err && typeof err.code === "string" ? err.code : "UNKNOWN";
-    });
-
-    child.on("close", async (code) => {
+    const finish = async (code: number | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -861,6 +862,18 @@ export async function runTirionInWorktree(
               failureReason: `${timedOut ? `Tirion timed out after ${timeoutMs}ms; ` : ""}${terminationError}`,
             }),
       });
+    };
+
+    child.stdout.on("data", (chunk: Buffer) => stdoutChunks.push(chunk.toString("utf8")));
+    child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk.toString("utf8")));
+
+    child.once("error", (err) => {
+      spawnErrorCode = "code" in err && typeof err.code === "string" ? err.code : "UNKNOWN";
+      void finish(null);
+    });
+
+    child.once("close", (code) => {
+      void finish(code);
     });
 
     child.stdin?.write(prompt);

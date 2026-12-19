@@ -630,12 +630,20 @@ test("process-tree termination awaits a child exit", async () => {
       windowsHide: true,
     },
   );
-  await new Promise<void>((resolve, reject) => {
-    child.once("spawn", () => resolve());
-    child.once("error", reject);
-  });
-  await terminateProcessTree(child, 250);
-  assert.ok(child.exitCode !== null || child.signalCode !== null);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      child.once("spawn", () => resolve());
+      child.once("error", reject);
+    });
+    await terminateProcessTree(child, 250);
+    assert.ok(child.exitCode !== null || child.signalCode !== null);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      await terminateProcessTree(child, 250).catch(() => {
+        child.kill("SIGKILL");
+      });
+    }
+  }
 });
 
 test("resolveGitExecutable accepts a valid absolute GIT_BIN override and rejects invalid ones", async () => {
