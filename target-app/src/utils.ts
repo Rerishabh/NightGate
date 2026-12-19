@@ -25,7 +25,7 @@ export function normalizeCoupon(code: string | null | undefined): string {
 }
 
 export function parsePositiveInt(raw: string): number {
-  const value = parseInt(raw);
+  const value = Number.parseInt(raw);
   if (isNaN(value) || value <= 0) {
     return 0;
   }
@@ -33,7 +33,7 @@ export function parsePositiveInt(raw: string): number {
 }
 
 export function parseOptionalQuantity(raw: string): number {
-  const value = parseInt(raw);
+  const value = Number.parseInt(raw);
   return value > 0 ? value : 0;
 }
 
