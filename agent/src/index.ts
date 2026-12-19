@@ -25,6 +25,7 @@ import {
 } from "./nightgate.ts";
 import { writeMorningReport } from "./report.ts";
 import type { SonarConfig } from "./sonar.ts";
+import { sanitizeDiagnosticText } from "./worker.ts";
 
 export interface NightgateConfiguration extends SonarConfig {
   readonly tirionBin: string;
@@ -42,6 +43,40 @@ export interface HumanApprovalRequest {
   readonly issueKey: string;
   readonly approved: boolean;
 }
+
+export interface EnduranceOptions {
+  readonly enabled: boolean;
+  readonly durationMs: number;
+  readonly intervalMs: number;
+}
+
+export interface ParsedCliArgs {
+  readonly approval?: HumanApprovalRequest;
+  readonly endurance?: EnduranceOptions;
+}
+
+export interface PassSummary {
+  readonly summaryRunId: string;
+  readonly discoveredCount: number;
+  readonly eligibleIssueCount: number;
+  readonly processedCount: number;
+  readonly skippedCount: number;
+}
+
+export interface EnduranceSessionSummary {
+  readonly sessionId: string;
+  readonly logPath: string;
+  readonly stopReason: "deadline_reached" | "SIGINT" | "SIGTERM";
+  readonly totalCycles: number;
+  readonly completedCycles: number;
+  readonly failedCycles: number;
+  readonly totalDiscoveredCount: number;
+  readonly totalProcessedCount: number;
+  readonly totalSkippedCount: number;
+}
+
+const DEFAULT_ENDURANCE_DURATION_MS = 6 * 60 * 60 * 1000;
+const DEFAULT_ENDURANCE_INTERVAL_MS = 5 * 60 * 1000;
 
 export function validateEnvironment(
   env: Readonly<Record<string, string | undefined>>,
@@ -134,15 +169,42 @@ export function validateEnvironment(
   };
 }
 
-function parseApprovalArgs(args: readonly string[]): HumanApprovalRequest | undefined {
-  if (args.length === 0) return undefined;
-  if (args.length !== 2 || (args[0] !== "--approve" && args[0] !== "--reject")) {
-    throw new Error("Usage: nightgate [--approve ISSUE_KEY | --reject ISSUE_KEY]");
+export function parseCliArgs(
+  args: readonly string[],
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): ParsedCliArgs {
+  if (args.length === 0) return {};
+  if (args[0] === "--approve" || args[0] === "--reject") {
+    if (args.length !== 2 || args[1].trim().length === 0) {
+      throw new Error("Usage: nightgate [--approve ISSUE_KEY | --reject ISSUE_KEY]");
+    }
+    return { approval: { issueKey: args[1].trim(), approved: args[0] === "--approve" } };
   }
-  if (args[1].trim().length === 0) {
-    throw new Error("An issue key is required for a human approval decision.");
+  if (args[0] === "--endurance") {
+    let durationMs = Number(env.NIGHTGATE_ENDURANCE_DURATION_MS ?? String(DEFAULT_ENDURANCE_DURATION_MS));
+    let intervalMs = Number(env.NIGHTGATE_ENDURANCE_INTERVAL_MS ?? String(DEFAULT_ENDURANCE_INTERVAL_MS));
+    for (let index = 1; index < args.length; index += 1) {
+      const flag = args[index];
+      const value = args[index + 1];
+      if (flag === "--duration-ms" && value !== undefined) {
+        durationMs = Number(value);
+        index += 1;
+      } else if (flag === "--interval-ms" && value !== undefined) {
+        intervalMs = Number(value);
+        index += 1;
+      } else {
+        throw new Error("Usage: nightgate --endurance [--duration-ms MS] [--interval-ms MS]");
+      }
+    }
+    if (!Number.isSafeInteger(durationMs) || durationMs < 1) {
+      throw new Error("Endurance durationMs must be a positive integer.");
+    }
+    if (!Number.isSafeInteger(intervalMs) || intervalMs < 0) {
+      throw new Error("Endurance intervalMs must be a non-negative integer.");
+    }
+    return { endurance: { enabled: true, durationMs, intervalMs } };
   }
-  return { issueKey: args[1].trim(), approved: args[0] === "--approve" };
+  throw new Error("Usage: nightgate [--approve ISSUE_KEY | --reject ISSUE_KEY | --endurance [--duration-ms MS] [--interval-ms MS]]");
 }
 
 function repositoryRoot(): string {
@@ -255,6 +317,229 @@ async function recordRunEvent(
   })}\n`, "utf8");
 }
 
+interface NightgateExecutionContext {
+  readonly root: string;
+  readonly runsDirectory: string;
+  readonly store: SqliteWorkflowRunStore;
+  readonly checkpointer: ReturnType<typeof createWorkflowCheckpointer>;
+}
+
+async function executeSinglePass(
+  config: NightgateConfiguration,
+  context: NightgateExecutionContext,
+  approval?: HumanApprovalRequest,
+): Promise<PassSummary> {
+  const { root, runsDirectory, store, checkpointer } = context;
+  const { services, issues, discoveredCount } = config.dryRun
+    ? {
+        services: createDryRunServices(),
+        issues: [{
+          key: "NIGHTGATE-DRY-RUN",
+          rule: "dry-run-rule",
+          severity: "MAJOR" as const,
+          component: "Rerishabh_NightGate:target-app/src/dry-run.ts",
+          message: "Synthetic issue used only to validate workflow wiring.",
+          state: "DISCOVERED" as const,
+          attempts: 0,
+          updatedAt: new Date().toISOString(),
+        }],
+        discoveredCount: 1,
+      }
+    : await createProductionServices(config, {
+        repoRoot: root,
+        dryRun: false,
+        submitDraftPr: config.submitDraftPr,
+        ...(config.submitDraftPr &&
+          config.githubToken !== undefined &&
+          config.githubRepository !== undefined
+          ? {
+              github: {
+                token: config.githubToken,
+                repository: config.githubRepository,
+              } satisfies GitHubConfig,
+            }
+          : {}),
+        sonarPollTimeoutMs: config.sonarPollTimeoutMs,
+        sonarPollIntervalMs: config.sonarPollIntervalMs,
+        publicationJournalDirectory: runsDirectory,
+      });
+  const workflow = createNightgateWorkflow(services);
+
+  await mkdir(runsDirectory, { recursive: true });
+  const summaryRunId = randomUUID();
+  const summaryLogPath = path.join(runsDirectory, `${summaryRunId}.jsonl`);
+  await writeExecutionLog(summaryLogPath, {
+    runId: summaryRunId,
+    issueKey: approval?.issueKey ?? "*",
+    state: "RUN_STARTED",
+    evidence: {
+      dryRun: config.dryRun,
+      discoveredCount,
+      eligibleIssueCount: issues.length,
+      issueKeys: issues.map((issue) => issue.key),
+    },
+  });
+
+  let approvalHandled = false;
+  let processedCount = 0;
+  let skippedCount = 0;
+  await dispatchWithinLimit(issues, config.maxIssues, async (issue) => {
+    const threadId = issueThreadId(issue.key);
+    const previous = (await store.listByThread(threadId, { limit: 1 }))[0];
+    const eligibility = evaluateIssueEligibility(issue.key, previous, approval);
+    if (eligibility.kind === "skip") {
+      skippedCount += 1;
+      if (eligibility.reason === "approval_pending") {
+        await writeExecutionLog(summaryLogPath, {
+          runId: summaryRunId,
+          issueKey: issue.key,
+          state: "APPROVAL_PENDING",
+          evidence: { approvalIds: [...eligibility.approvalIds] },
+        });
+      } else {
+        await writeExecutionLog(summaryLogPath, {
+          runId: summaryRunId,
+          issueKey: issue.key,
+          state: "ISSUE_SKIPPED",
+          evidence: {
+            reason: eligibility.reason === "terminal"
+              ? "Issue already has a terminal persisted result."
+              : "Persisted workflow failed without an interrupted-step checkpoint.",
+          },
+        });
+      }
+      return false;
+    }
+
+    const metadata = eligibility.kind === "approval" ? eligibility.metadata : undefined;
+    if (eligibility.kind === "approval") {
+      approvalHandled = true;
+    } else if (eligibility.kind === "resume" && previous !== undefined) {
+      await writeExecutionLog(summaryLogPath, {
+        runId: summaryRunId,
+        issueKey: issue.key,
+        state: "WORKFLOW_INTERRUPTED",
+        evidence: {
+          previousRunId: previous.id,
+          interruptedAt: previous.updatedAt,
+          reason: "Persisted failed workflow retained an interrupted-step checkpoint.",
+        },
+      });
+      await writeExecutionLog(summaryLogPath, {
+        runId: summaryRunId,
+        issueKey: issue.key,
+        state: "WORKFLOW_RESUMED",
+        evidence: {
+          previousRunId: previous.id,
+          fromCheckpoint: previous.run.checkpoints.at(-1)?.id ?? null,
+          restartAt: new Date().toISOString(),
+        },
+      });
+    }
+
+    const runId = randomUUID();
+    const runLogPath = path.join(runsDirectory, `${runId}.jsonl`);
+    await recordRunEvent(runLogPath, runId, issue.key, "RUN_STARTED", {
+      workflowThreadId: threadId,
+      dryRun: config.dryRun,
+    });
+    const run = await runNightgateWorkflow(workflow, { issueKey: issue.key, runId }, {
+      runId,
+      issueKey: issue.key,
+      threadId,
+      checkpointer,
+      logPath: runLogPath,
+      ...(metadata === undefined ? {} : { metadata }),
+    });
+    const result = workflowData(run.output);
+    const verificationStep = run.steps.find((step) => step.nodeId === "verify");
+    const verification = workflowData(verificationStep?.output);
+    await recordRunEvent(
+      runLogPath,
+      runId,
+      issue.key,
+      verificationStep === undefined
+        ? "VERIFICATION_SKIPPED"
+        : verification.candidateVerified === true
+          ? "VERIFICATION_PASSED"
+          : "VERIFICATION_FAILED",
+      {
+        candidateVerified: verification.candidateVerified === true,
+        candidateCommitSha: typeof verification.verifiedCandidateSha === "string"
+          ? verification.verifiedCandidateSha
+          : null,
+        pullRequestNumber: typeof verification.pullRequestNumber === "number"
+          ? verification.pullRequestNumber
+          : null,
+        pullRequestUrl: typeof verification.pullRequestUrl === "string"
+          ? verification.pullRequestUrl
+          : null,
+        pullRequestHeadSha: typeof verification.pullRequestHeadSha === "string"
+          ? verification.pullRequestHeadSha
+          : null,
+        analysisDate: typeof verification.analysisDate === "string"
+          ? verification.analysisDate
+          : null,
+        qualityGateStatus: typeof verification.qualityGateStatus === "string"
+          ? verification.qualityGateStatus
+          : null,
+        verificationOutcome: typeof verification.verificationOutcome === "string"
+          ? verification.verificationOutcome
+          : "MISSING_ANALYSIS",
+        reason: typeof verification.verificationReason === "string"
+          ? verification.verificationReason
+          : "Verification step did not produce candidate-specific evidence.",
+      },
+    );
+    await recordRunEvent(runLogPath, runId, issue.key, "WORKFLOW_COMPLETED", {
+      runStatus: run.status,
+      ...(typeof result.finalState === "string"
+        ? { finalState: result.finalState }
+        : {}),
+      pullRequestNumber: typeof result.pullRequestNumber === "number"
+        ? result.pullRequestNumber
+        : null,
+      pullRequestUrl: typeof result.pullRequestUrl === "string"
+        ? result.pullRequestUrl
+        : null,
+      pullRequestHeadSha: typeof result.pullRequestHeadSha === "string"
+        ? result.pullRequestHeadSha
+        : null,
+      candidateCommitSha: typeof result.candidateCommitSha === "string"
+        ? result.candidateCommitSha
+        : null,
+      analysisDate: typeof result.analysisDate === "string"
+        ? result.analysisDate
+        : null,
+      qualityGateStatus: typeof result.qualityGateStatus === "string"
+        ? result.qualityGateStatus
+        : null,
+      verificationOutcome: typeof result.verificationOutcome === "string"
+        ? result.verificationOutcome
+        : "MISSING_ANALYSIS",
+    });
+    processedCount += 1;
+    return true;
+  });
+
+  if (approval !== undefined && !approvalHandled) {
+    throw new Error(`No persisted approval request was found for issue ${approval.issueKey}.`);
+  }
+  const records: WorkflowRunRecord[] = await store.list();
+  const logEntries = await loadLogEntries(runsDirectory);
+  await writeMorningReport(records, path.join(runsDirectory, "morning-report.md"), logEntries);
+  console.log(`NightGate ${config.dryRun ? "dry-run" : "run"} complete. Issues discovered: ${discoveredCount}.`);
+  console.log(`Morning report: ${path.join(runsDirectory, "morning-report.md")}`);
+
+  return {
+    summaryRunId,
+    discoveredCount,
+    eligibleIssueCount: issues.length,
+    processedCount,
+    skippedCount,
+  };
+}
+
 async function runNightgate(
   config: NightgateConfiguration,
   approval?: HumanApprovalRequest,
@@ -263,213 +548,244 @@ async function runNightgate(
   const nightgateDirectory = path.join(root, ".nightgate");
   const runsDirectory = path.join(root, "runs");
   const releaseLock = await acquireSingleInstanceLock(path.join(nightgateDirectory, "runner.lock"));
-  const store = await SqliteWorkflowRunStore.open(path.join(nightgateDirectory, "nightgate.sqlite"));
-  const checkpointer = createWorkflowCheckpointer({
-    store,
-    durability: "sync",
-    claimLeaseMs: 300_000,
-    maxCheckpoints: 100,
-  });
+  let store: SqliteWorkflowRunStore | undefined;
 
   try {
-    const { services, issues, discoveredCount } = config.dryRun
-      ? {
-          services: createDryRunServices(),
-          issues: [{
-            key: "NIGHTGATE-DRY-RUN",
-            rule: "dry-run-rule",
-            severity: "MAJOR" as const,
-            component: "Rerishabh_NightGate:target-app/src/dry-run.ts",
-            message: "Synthetic issue used only to validate workflow wiring.",
-            state: "DISCOVERED" as const,
-            attempts: 0,
-            updatedAt: new Date().toISOString(),
-          }],
-          discoveredCount: 1,
-        }
-      : await createProductionServices(config, {
-          repoRoot: root,
-          dryRun: false,
-          submitDraftPr: config.submitDraftPr,
-          ...(config.submitDraftPr &&
-            config.githubToken !== undefined &&
-            config.githubRepository !== undefined
-            ? {
-                github: {
-                  token: config.githubToken,
-                  repository: config.githubRepository,
-                } satisfies GitHubConfig,
-              }
-            : {}),
-          sonarPollTimeoutMs: config.sonarPollTimeoutMs,
-          sonarPollIntervalMs: config.sonarPollIntervalMs,
-          publicationJournalDirectory: runsDirectory,
-        });
-    const workflow = createNightgateWorkflow(services);
+    store = await SqliteWorkflowRunStore.open(path.join(nightgateDirectory, "nightgate.sqlite"));
+    const checkpointer = createWorkflowCheckpointer({
+      store,
+      durability: "sync",
+      claimLeaseMs: 300_000,
+      maxCheckpoints: 100,
+    });
+    await executeSinglePass(config, { root, runsDirectory, store, checkpointer }, approval);
+  } finally {
+    store?.close();
+    await releaseLock();
+  }
+}
 
+export interface EnduranceDependencies {
+  readonly now?: () => number;
+  readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  readonly root?: string;
+  readonly runsDirectory?: string;
+  readonly lockPath?: string;
+  readonly sqlitePath?: string;
+  readonly registerSignals?: (handler: (signal: "SIGINT" | "SIGTERM") => void) => () => void;
+  readonly runPass?: (
+    config: NightgateConfiguration,
+    context: NightgateExecutionContext,
+  ) => Promise<PassSummary>;
+}
+
+export function defaultCancellableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted || ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function defaultRegisterSignals(handler: (signal: "SIGINT" | "SIGTERM") => void): () => void {
+  const onSigint = () => handler("SIGINT");
+  const onSigterm = () => handler("SIGTERM");
+  process.on("SIGINT", onSigint);
+  process.on("SIGTERM", onSigterm);
+  return () => {
+    process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onSigterm);
+  };
+}
+
+export async function runEndurance(
+  config: NightgateConfiguration,
+  options: EnduranceOptions,
+  deps: EnduranceDependencies = {},
+): Promise<EnduranceSessionSummary> {
+  const now = deps.now ?? (() => Date.now());
+  const sleep = deps.sleep ?? defaultCancellableSleep;
+  const root = deps.root ?? repositoryRoot();
+  const nightgateDirectory = path.join(root, ".nightgate");
+  const runsDirectory = deps.runsDirectory ?? path.join(root, "runs");
+  const lockPath = deps.lockPath ?? path.join(nightgateDirectory, "runner.lock");
+  const sqlitePath = deps.sqlitePath ?? path.join(nightgateDirectory, "nightgate.sqlite");
+  const registerSignals = deps.registerSignals ?? defaultRegisterSignals;
+  const runPass = deps.runPass ?? ((cfg, ctx) => executeSinglePass(cfg, ctx));
+
+  const releaseLock = await acquireSingleInstanceLock(lockPath);
+  const sessionId = randomUUID();
+  const logPath = path.join(runsDirectory, `endurance-${sessionId}.jsonl`);
+  const sleepAbort = new AbortController();
+  let shutdownSignal: "SIGINT" | "SIGTERM" | undefined;
+  let shutdownRequestedAt: string | undefined;
+  let store: SqliteWorkflowRunStore | undefined;
+
+  const unregisterSignals = registerSignals((signal) => {
+    if (shutdownSignal === undefined) {
+      shutdownSignal = signal;
+      shutdownRequestedAt = new Date(now()).toISOString();
+      sleepAbort.abort();
+    }
+  });
+
+  const startedAtMs = now();
+  const deadlineMs = startedAtMs + options.durationMs;
+  let totalCycles = 0;
+  let completedCycles = 0;
+  let failedCycles = 0;
+  let totalDiscoveredCount = 0;
+  let totalProcessedCount = 0;
+  let totalSkippedCount = 0;
+
+  try {
+    store = await SqliteWorkflowRunStore.open(sqlitePath);
+    const checkpointer = createWorkflowCheckpointer({
+      store,
+      durability: "sync",
+      claimLeaseMs: 300_000,
+      maxCheckpoints: 100,
+    });
     await mkdir(runsDirectory, { recursive: true });
-    const summaryRunId = randomUUID();
-    const summaryLogPath = path.join(runsDirectory, `${summaryRunId}.jsonl`);
-    await writeExecutionLog(summaryLogPath, {
-      runId: summaryRunId,
-      issueKey: approval?.issueKey ?? "*",
-      state: "RUN_STARTED",
+    await writeExecutionLog(logPath, {
+      runId: sessionId,
+      issueKey: "*",
+      state: "ENDURANCE_SESSION_STARTED",
       evidence: {
+        sessionId,
+        durationMs: options.durationMs,
+        intervalMs: options.intervalMs,
+        deadlineAt: new Date(deadlineMs).toISOString(),
+        maxIssuesPerPass: config.maxIssues,
         dryRun: config.dryRun,
-        discoveredCount,
-        eligibleIssueCount: issues.length,
-        issueKeys: issues.map((issue) => issue.key),
+        submitDraftPr: config.submitDraftPr,
       },
     });
 
-    let approvalHandled = false;
-    await dispatchWithinLimit(issues, config.maxIssues, async (issue) => {
-      const threadId = issueThreadId(issue.key);
-      const previous = (await store.listByThread(threadId, { limit: 1 }))[0];
-      const eligibility = evaluateIssueEligibility(issue.key, previous, approval);
-      if (eligibility.kind === "skip") {
-        if (eligibility.reason === "approval_pending") {
-          await writeExecutionLog(summaryLogPath, {
-            runId: summaryRunId,
-            issueKey: issue.key,
-            state: "APPROVAL_PENDING",
-            evidence: { approvalIds: [...eligibility.approvalIds] },
-          });
-        } else {
-          await writeExecutionLog(summaryLogPath, {
-            runId: summaryRunId,
-            issueKey: issue.key,
-            state: "ISSUE_SKIPPED",
-            evidence: {
-              reason: eligibility.reason === "terminal"
-                ? "Issue already has a terminal persisted result."
-                : "Persisted workflow failed without an interrupted-step checkpoint.",
-            },
-          });
-        }
-        return false;
-      }
+    while (shutdownSignal === undefined && now() < deadlineMs) {
+      totalCycles += 1;
+      const cycle = totalCycles;
+      const cycleStartMs = now();
+      await writeExecutionLog(logPath, {
+        runId: sessionId,
+        issueKey: "*",
+        state: "ENDURANCE_CYCLE_STARTED",
+        evidence: { sessionId, cycle },
+      });
 
-      const metadata = eligibility.kind === "approval" ? eligibility.metadata : undefined;
-      if (eligibility.kind === "approval") {
-        approvalHandled = true;
-      } else if (eligibility.kind === "resume" && previous !== undefined) {
-        await writeExecutionLog(summaryLogPath, {
-          runId: summaryRunId,
-          issueKey: issue.key,
-          state: "WORKFLOW_INTERRUPTED",
+      try {
+        const summary = await runPass(config, { root, runsDirectory, store, checkpointer });
+        completedCycles += 1;
+        totalDiscoveredCount += summary.discoveredCount;
+        totalProcessedCount += summary.processedCount;
+        totalSkippedCount += summary.skippedCount;
+        await writeExecutionLog(logPath, {
+          runId: sessionId,
+          issueKey: "*",
+          state: "ENDURANCE_CYCLE_COMPLETED",
           evidence: {
-            previousRunId: previous.id,
-            interruptedAt: previous.updatedAt,
-            reason: "Persisted failed workflow retained an interrupted-step checkpoint.",
+            sessionId,
+            cycle,
+            summaryRunId: summary.summaryRunId,
+            discoveredCount: summary.discoveredCount,
+            eligibleIssueCount: summary.eligibleIssueCount,
+            processedCount: summary.processedCount,
+            skippedCount: summary.skippedCount,
+            durationMs: Math.max(0, now() - cycleStartMs),
           },
         });
-        await writeExecutionLog(summaryLogPath, {
-          runId: summaryRunId,
-          issueKey: issue.key,
-          state: "WORKFLOW_RESUMED",
+      } catch (error: unknown) {
+        failedCycles += 1;
+        const message = sanitizeDiagnosticText(
+          error instanceof Error ? error.message : "Unknown endurance cycle failure.",
+          1_000,
+        );
+        await writeExecutionLog(logPath, {
+          runId: sessionId,
+          issueKey: "*",
+          state: "ENDURANCE_CYCLE_FAILED",
           evidence: {
-            previousRunId: previous.id,
-            fromCheckpoint: previous.run.checkpoints.at(-1)?.id ?? null,
-            restartAt: new Date().toISOString(),
+            sessionId,
+            cycle,
+            error: message,
+            durationMs: Math.max(0, now() - cycleStartMs),
           },
         });
       }
 
-      const runId = randomUUID();
-      const runLogPath = path.join(runsDirectory, `${runId}.jsonl`);
-      await recordRunEvent(runLogPath, runId, issue.key, "RUN_STARTED", {
-        workflowThreadId: threadId,
-        dryRun: config.dryRun,
-      });
-      const run = await runNightgateWorkflow(workflow, { issueKey: issue.key, runId }, {
-        runId,
-        issueKey: issue.key,
-        threadId,
-        checkpointer,
-        logPath: runLogPath,
-        ...(metadata === undefined ? {} : { metadata }),
-      });
-      const result = workflowData(run.output);
-      const verificationStep = run.steps.find((step) => step.nodeId === "verify");
-      const verification = workflowData(verificationStep?.output);
-      await recordRunEvent(
-        runLogPath,
-        runId,
-        issue.key,
-        verificationStep === undefined
-          ? "VERIFICATION_SKIPPED"
-          : verification.candidateVerified === true
-            ? "VERIFICATION_PASSED"
-            : "VERIFICATION_FAILED",
-        {
-          candidateVerified: verification.candidateVerified === true,
-          candidateCommitSha: typeof verification.verifiedCandidateSha === "string"
-            ? verification.verifiedCandidateSha
-            : null,
-          pullRequestNumber: typeof verification.pullRequestNumber === "number"
-            ? verification.pullRequestNumber
-            : null,
-          pullRequestUrl: typeof verification.pullRequestUrl === "string"
-            ? verification.pullRequestUrl
-            : null,
-          pullRequestHeadSha: typeof verification.pullRequestHeadSha === "string"
-            ? verification.pullRequestHeadSha
-            : null,
-          analysisDate: typeof verification.analysisDate === "string"
-            ? verification.analysisDate
-            : null,
-          qualityGateStatus: typeof verification.qualityGateStatus === "string"
-            ? verification.qualityGateStatus
-            : null,
-          verificationOutcome: typeof verification.verificationOutcome === "string"
-            ? verification.verificationOutcome
-            : "MISSING_ANALYSIS",
-          reason: typeof verification.verificationReason === "string"
-            ? verification.verificationReason
-            : "Verification step did not produce candidate-specific evidence.",
+      if (shutdownSignal !== undefined || now() >= deadlineMs) {
+        break;
+      }
+
+      const waitMs = Math.min(options.intervalMs, Math.max(0, deadlineMs - now()));
+      if (waitMs > 0) {
+        await writeExecutionLog(logPath, {
+          runId: sessionId,
+          issueKey: "*",
+          state: "ENDURANCE_INTERVAL_WAIT",
+          evidence: { sessionId, cycle, waitMs },
+        });
+        await sleep(waitMs, sleepAbort.signal);
+      }
+    }
+
+    if (shutdownSignal !== undefined) {
+      await writeExecutionLog(logPath, {
+        runId: sessionId,
+        issueKey: "*",
+        state: "ENDURANCE_SHUTDOWN_REQUESTED",
+        evidence: {
+          sessionId,
+          signal: shutdownSignal,
+          requestedAt: shutdownRequestedAt ?? new Date(now()).toISOString(),
         },
-      );
-      await recordRunEvent(runLogPath, runId, issue.key, "WORKFLOW_COMPLETED", {
-        runStatus: run.status,
-        ...(typeof result.finalState === "string"
-          ? { finalState: result.finalState }
-          : {}),
-        pullRequestNumber: typeof result.pullRequestNumber === "number"
-          ? result.pullRequestNumber
-          : null,
-        pullRequestUrl: typeof result.pullRequestUrl === "string"
-          ? result.pullRequestUrl
-          : null,
-        pullRequestHeadSha: typeof result.pullRequestHeadSha === "string"
-          ? result.pullRequestHeadSha
-          : null,
-        candidateCommitSha: typeof result.candidateCommitSha === "string"
-          ? result.candidateCommitSha
-          : null,
-        analysisDate: typeof result.analysisDate === "string"
-          ? result.analysisDate
-          : null,
-        qualityGateStatus: typeof result.qualityGateStatus === "string"
-          ? result.qualityGateStatus
-          : null,
-        verificationOutcome: typeof result.verificationOutcome === "string"
-          ? result.verificationOutcome
-          : "MISSING_ANALYSIS",
       });
-      return true;
+    }
+
+    const stopReason: EnduranceSessionSummary["stopReason"] =
+      shutdownSignal ?? "deadline_reached";
+    await writeExecutionLog(logPath, {
+      runId: sessionId,
+      issueKey: "*",
+      state: "ENDURANCE_SESSION_COMPLETED",
+      evidence: {
+        sessionId,
+        stopReason,
+        totalCycles,
+        completedCycles,
+        failedCycles,
+        totalDiscoveredCount,
+        totalProcessedCount,
+        totalSkippedCount,
+      },
     });
 
-    if (approval !== undefined && !approvalHandled) {
-      throw new Error(`No persisted approval request was found for issue ${approval.issueKey}.`);
-    }
-    const records: WorkflowRunRecord[] = await store.list();
-    const logEntries = await loadLogEntries(runsDirectory);
-    await writeMorningReport(records, path.join(runsDirectory, "morning-report.md"), logEntries);
-    console.log(`NightGate ${config.dryRun ? "dry-run" : "run"} complete. Issues discovered: ${discoveredCount}.`);
-    console.log(`Morning report: ${path.join(runsDirectory, "morning-report.md")}`);
+    console.log(
+      `NightGate endurance complete (${stopReason}). Cycles: ${totalCycles} (completed: ${completedCycles}, failed: ${failedCycles}).`,
+    );
+    console.log(`Endurance log: ${logPath}`);
+
+    return {
+      sessionId,
+      logPath,
+      stopReason,
+      totalCycles,
+      completedCycles,
+      failedCycles,
+      totalDiscoveredCount,
+      totalProcessedCount,
+      totalSkippedCount,
+    };
   } finally {
-    store.close();
+    unregisterSignals();
+    store?.close();
     await releaseLock();
   }
 }
@@ -479,8 +795,12 @@ export async function main(
   args: readonly string[] = process.argv.slice(2),
 ): Promise<void> {
   const config = validateEnvironment(env);
-  const approval = parseApprovalArgs(args);
-  await runNightgate(config, approval);
+  const parsed = parseCliArgs(args, env);
+  if (parsed.endurance !== undefined) {
+    await runEndurance(config, parsed.endurance);
+    return;
+  }
+  await runNightgate(config, parsed.approval);
 }
 
 const isDirectExecution = process.argv[1] !== undefined &&

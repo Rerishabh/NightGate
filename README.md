@@ -1,4 +1,4 @@
-﻿# NightGate
+# NightGate
 
 Autonomous AI-powered tech-debt remediation crew built for the **Night Shift** hackathon using **Omega**, **Tirion**, and **SonarQube Cloud**.
 
@@ -91,6 +91,14 @@ npm run nightgate
 ```
 
 Live mode can invoke Tirion and, when opted in, push the isolated candidate branch and create a draft PR. Review the configuration and run evidence before enabling it. NightGate does not merge or approve PRs.
+
+For **bounded endurance mode** (defaulting to a 6-hour duration and 5-minute interval between passes):
+
+```powershell
+npm run nightgate:endurance
+```
+
+Duration and interval can be configured via `NIGHTGATE_ENDURANCE_DURATION_MS` and `NIGHTGATE_ENDURANCE_INTERVAL_MS` or CLI flags (`npm run nightgate:endurance -- --duration-ms 120000 --interval-ms 30000`). Endurance mode holds the single-instance lock for the entire session, skips already-completed issues via SQLite persistence, writes session/cycle JSONL events to `runs/endurance-<sessionId>.jsonl`, and handles `SIGINT`/`SIGTERM` gracefully by finishing any in-flight pass without starting a new one.
 
 After a verified candidate reaches the approval boundary, a human can record a decision for its issue:
 

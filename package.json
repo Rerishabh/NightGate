@@ -5,6 +5,7 @@
   "main": "index.js",
   "scripts": {
     "nightgate": "node --env-file=.env agent/src/index.ts",
+    "nightgate:endurance": "node --env-file=.env agent/src/index.ts --endurance",
     "test": "npm --prefix target-app test && npm --prefix agent test",
     "check": "npm --prefix agent run check"
   },
