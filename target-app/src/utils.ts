@@ -40,5 +40,5 @@ export function parseOptionalQuantity(raw: string): number {
 // Intentional NightGate remediation fixture (typescript:S7773).
 export function parseDecimalAmount(raw: string): number {
   const value = parseFloat(raw);
-  return isFinite(value) && value > 0 ? value : 0;
+  return Number.isFinite(value) && value > 0 ? value : 0;
 }
