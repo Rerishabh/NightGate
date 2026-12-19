@@ -9,6 +9,7 @@ import {
   buildWorkflowCompletedEvidence,
   dispatchWithinLimit,
   evaluateIssueEligibility,
+  findExistingOpenPullRequestForIssue,
 } from "../src/index.ts";
 import {
   createDryRunServices,
@@ -750,4 +751,52 @@ test("waiting approval preserves verified PR/Sonar evidence in WORKFLOW_COMPLETE
     assert.match(report, /\| WAITING-VERIFIED-1 \| Review the independently verified candidate before any merge\. \|/);
     assert.match(report, /No candidate is automatically merged\./);
   });
+});
+
+test("findExistingOpenPullRequestForIssue skips fresh issues with an open PR on their deterministic branch", async () => {
+  const lookups: string[] = [];
+  const skipInfo = await findExistingOpenPullRequestForIssue(
+    "AaKJlNJNzAHrD9iM7Pwh",
+    "C:\\repo",
+    {
+      dryRun: false,
+      submitDraftPr: true,
+      githubToken: "placeholder-token",
+      githubRepository: "Rerishabh/NightGate",
+    },
+    async (_github, branch) => {
+      lookups.push(branch);
+      return {
+        number: 3,
+        url: "https://github.com/Rerishabh/NightGate/pull/3",
+        state: "open",
+        draft: true,
+        headRef: branch,
+        headSha: "fa6340041001580f574dfcd87b96b57b05b30adf",
+        baseRef: "main",
+      };
+    },
+  );
+  assert.equal(lookups.length, 1);
+  assert.ok(lookups[0].startsWith("nightgate/fix-aakjlnjnzahrd9im7pwh-"));
+  assert.deepEqual(skipInfo, {
+    branch: lookups[0],
+    pullRequestNumber: 3,
+    pullRequestUrl: "https://github.com/Rerishabh/NightGate/pull/3",
+  });
+
+  const dryRunResult = await findExistingOpenPullRequestForIssue(
+    "AaKJlNJNzAHrD9iM7Pwh",
+    "C:\\repo",
+    {
+      dryRun: true,
+      submitDraftPr: true,
+      githubToken: "placeholder-token",
+      githubRepository: "Rerishabh/NightGate",
+    },
+    async () => {
+      throw new Error("Should not look up PRs in dry-run mode");
+    },
+  );
+  assert.equal(dryRunResult, null);
 });

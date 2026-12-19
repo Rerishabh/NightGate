@@ -6,7 +6,7 @@ import {
   type JsonObject,
   type WorkflowRunRecord,
 } from "@future-agi/omega-core";
-import type { GitHubConfig } from "./github.ts";
+import { findOpenPullRequest, type GitHubConfig, type GitHubPullRequest } from "./github.ts";
 import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, readdir } from "node:fs/promises";
 import path from "node:path";
@@ -25,7 +25,7 @@ import {
 } from "./nightgate.ts";
 import { writeMorningReport } from "./report.ts";
 import type { SonarConfig } from "./sonar.ts";
-import { sanitizeDiagnosticText } from "./worker.ts";
+import { issueWorktreeIdentity, sanitizeDiagnosticText } from "./worker.ts";
 
 export interface NightgateConfiguration extends SonarConfig {
   readonly tirionBin: string;
@@ -209,6 +209,47 @@ export function parseCliArgs(
 
 function repositoryRoot(): string {
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+}
+
+export interface OpenPullRequestSkipInfo {
+  readonly branch: string;
+  readonly pullRequestNumber: number;
+  readonly pullRequestUrl: string;
+}
+
+export async function findExistingOpenPullRequestForIssue(
+  issueKey: string,
+  repoRoot: string,
+  config: Pick<NightgateConfiguration, "dryRun" | "submitDraftPr" | "githubToken" | "githubRepository">,
+  lookupOpenPullRequest: (
+    github: GitHubConfig,
+    branch: string,
+  ) => Promise<GitHubPullRequest | null> = findOpenPullRequest,
+): Promise<OpenPullRequestSkipInfo | null> {
+  if (
+    config.dryRun ||
+    !config.submitDraftPr ||
+    config.githubToken === undefined ||
+    config.githubRepository === undefined
+  ) {
+    return null;
+  }
+  const { branch } = issueWorktreeIdentity(
+    issueKey,
+    path.join(repoRoot, ".nightgate", "worktrees"),
+  );
+  const existingPr = await lookupOpenPullRequest(
+    { token: config.githubToken, repository: config.githubRepository },
+    branch,
+  );
+  if (existingPr === null) {
+    return null;
+  }
+  return {
+    branch,
+    pullRequestNumber: existingPr.number,
+    pullRequestUrl: existingPr.url,
+  };
 }
 
 export function buildWorkflowCompletedEvidence(
@@ -446,6 +487,25 @@ async function executeSinglePass(
         });
       }
       return false;
+    }
+
+    if (eligibility.kind === "fresh") {
+      const existingPr = await findExistingOpenPullRequestForIssue(issue.key, root, config);
+      if (existingPr !== null) {
+        skippedCount += 1;
+        await writeExecutionLog(summaryLogPath, {
+          runId: summaryRunId,
+          issueKey: issue.key,
+          state: "ISSUE_SKIPPED",
+          evidence: {
+            reason: "An open pull request already exists for this issue branch.",
+            pullRequestNumber: existingPr.pullRequestNumber,
+            pullRequestUrl: existingPr.pullRequestUrl,
+            branch: existingPr.branch,
+          },
+        });
+        return false;
+      }
     }
 
     const metadata = eligibility.kind === "approval" ? eligibility.metadata : undefined;
