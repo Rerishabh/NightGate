@@ -16,6 +16,7 @@ import {
   parsePorcelainStatus,
   parseTirionResultJson,
   pushCandidateBranch,
+  resolveGitExecutable,
   runGit,
   runIndependentLocalTests,
   terminateProcessTree,
@@ -635,4 +636,34 @@ test("process-tree termination awaits a child exit", async () => {
   });
   await terminateProcessTree(child, 250);
   assert.ok(child.exitCode !== null || child.signalCode !== null);
+});
+
+test("resolveGitExecutable accepts a valid absolute GIT_BIN override and rejects invalid ones", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "nightgate-git-bin-"));
+  const fakeGit = path.join(directory, process.platform === "win32" ? "git.exe" : "git");
+  await writeFile(fakeGit, "", { mode: 0o755 });
+  try {
+    assert.equal(resolveGitExecutable({ env: { GIT_BIN: fakeGit } }), fakeGit);
+    assert.throws(
+      () => resolveGitExecutable({ env: { GIT_BIN: "git" } }),
+      /GIT_BIN must be set to an absolute path/,
+    );
+    assert.throws(
+      () => resolveGitExecutable({ env: { GIT_BIN: path.join(directory, "missing-git") } }),
+      /GIT_BIN must be set to an absolute path/,
+    );
+    assert.throws(
+      () => resolveGitExecutable({ env: { GIT_BIN: directory } }),
+      /GIT_BIN must be set to an absolute path/,
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("resolveGitExecutable fails closed when no standard Git installation is found", () => {
+  assert.throws(
+    () => resolveGitExecutable({ env: {}, candidates: [] }),
+    /Unable to locate Git in standard installation directories/,
+  );
 });

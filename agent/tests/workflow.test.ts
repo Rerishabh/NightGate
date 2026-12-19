@@ -18,10 +18,94 @@ import {
 } from "../src/nightgate.ts";
 import { renderMorningReport } from "../src/report.ts";
 import type { NightgateServices } from "../src/nightgate.ts";
+import type { DebtIssue } from "../src/types.ts";
 import { SqliteWorkflowRunStore, createWorkflowCheckpointer } from "@future-agi/omega-core";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+
+async function withWorkflowCheckpointer(
+  prefix: string,
+  fn: (context: {
+    store: SqliteWorkflowRunStore;
+    checkpointer: ReturnType<typeof createWorkflowCheckpointer>;
+  }) => Promise<void>,
+): Promise<void> {
+  const directory = await mkdtemp(path.join(os.tmpdir(), prefix));
+  const store = await SqliteWorkflowRunStore.open(path.join(directory, "state.sqlite"));
+  try {
+    const checkpointer = createWorkflowCheckpointer({
+      store,
+      durability: "sync",
+      claimLeaseMs: 300_000,
+      maxCheckpoints: 100,
+    });
+    await fn({ store, checkpointer });
+  } finally {
+    store.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+function makeCompletedReceipt() {
+  return {
+    valid: true,
+    status: "completed",
+    structuredStatus: "completed",
+    exitClassification: "success",
+    exitCode: 0,
+    sessionId: "fixture-session",
+    model: "fixture-model",
+    inputTokens: 1,
+    outputTokens: 1,
+    finalText: "OK",
+    stopReason: "end_turn",
+  } as const;
+}
+
+function makeFixtureIssue(overrides: Partial<DebtIssue> & Pick<DebtIssue, "key" | "message">): DebtIssue {
+  return {
+    rule: "fixture:rule",
+    severity: "MAJOR",
+    component: "project:target-app/src/fixture.ts",
+    state: "DISCOVERED",
+    attempts: 0,
+    updatedAt: new Date().toISOString(),
+    ...overrides,
+  };
+}
+
+function makeMockServices(
+  issue: DebtIssue,
+  overrides: Partial<NightgateServices> = {},
+): NightgateServices {
+  const base: NightgateServices = {
+    async discover() {
+      return { issueKey: issue.key, issue } as unknown as JsonObject;
+    },
+    async triage() {
+      return { accepted: true };
+    },
+    async patch() {
+      return {
+        patchCompleted: true,
+        receipt: makeCompletedReceipt(),
+        scopeCheck: { passed: true },
+        worktreeRecovery: { status: "created", safeToContinue: true },
+      };
+    },
+    async localTests() {
+      return { testsPassed: true };
+    },
+    async candidateCommit() {
+      return { candidateCreated: false };
+    },
+    async sonarAnalysis() {
+      return { candidateEvidence: {} };
+    },
+  };
+  return { ...base, ...overrides };
+}
 
 test("NightGate workflow defines the required stages and human approval gate", () => {
   const workflow = createNightgateWorkflow(createDryRunServices());
@@ -299,28 +383,8 @@ test("issue eligibility skips persisted records and resumes interrupted checkpoi
 });
 
 test("workflow advances to LOCAL_TESTS only with a valid receipt, scoped changes, and safe worktree", async () => {
-  const directory = await mkdtemp(path.join(os.tmpdir(), "nightgate-patch-gate-"));
-  const store = await SqliteWorkflowRunStore.open(path.join(directory, "state.sqlite"));
-  try {
-    const checkpointer = createWorkflowCheckpointer({
-      store,
-      durability: "sync",
-      claimLeaseMs: 300_000,
-      maxCheckpoints: 100,
-    });
-    const completedReceipt = {
-      valid: true,
-      status: "completed",
-      structuredStatus: "completed",
-      exitClassification: "success",
-      exitCode: 0,
-      sessionId: "fixture-session",
-      model: "fixture-model",
-      inputTokens: 1,
-      outputTokens: 1,
-      finalText: "OK",
-      stopReason: "end_turn",
-    } as const;
+  await withWorkflowCheckpointer("nightgate-patch-gate-", async ({ checkpointer }) => {
+    const completedReceipt = makeCompletedReceipt();
     const cases = [
       {
         name: "valid",
@@ -361,20 +425,11 @@ test("workflow advances to LOCAL_TESTS only with a valid receipt, scoped changes
 
     for (const scenario of cases) {
       let localTestsStarted = false;
-      const issue = {
+      const issue = makeFixtureIssue({
         key: `PATCH-GATE-${scenario.name}`,
-        rule: "fixture:rule",
-        severity: "MAJOR" as const,
-        component: "project:target-app/src/fixture.ts",
         message: "Patch gate fixture",
-        state: "DISCOVERED" as const,
-        attempts: 0,
-        updatedAt: new Date().toISOString(),
-      };
-      const services: NightgateServices = {
-        async discover() {
-          return { issueKey: issue.key, issue };
-        },
+      });
+      const services = makeMockServices(issue, {
         async triage() {
           return { accepted: true, triageReason: "fixture accepted" };
         },
@@ -390,13 +445,7 @@ test("workflow advances to LOCAL_TESTS only with a valid receipt, scoped changes
           localTestsStarted = true;
           return { testsPassed: false, testSummary: "stop after checking the gate" };
         },
-        async candidateCommit() {
-          return { candidateCreated: false };
-        },
-        async sonarAnalysis() {
-          return { candidateEvidence: {} };
-        },
-      };
+      });
       const run = await runNightgateWorkflow(
         createNightgateWorkflow(services),
         { issueKey: issue.key },
@@ -424,22 +473,11 @@ test("workflow advances to LOCAL_TESTS only with a valid receipt, scoped changes
       scopeCheck: { passed: true },
       worktreeRecovery: { status: "existing_clean", safeToContinue: true },
     }).patchCompleted, true);
-  } finally {
-    store.close();
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
 });
 
 test("dry-run executes the real Omega workflow and stops short of candidate verification and approval", async () => {
-  const directory = await mkdtemp(path.join(os.tmpdir(), "nightgate-dry-run-"));
-  const store = await SqliteWorkflowRunStore.open(path.join(directory, "state.sqlite"));
-  try {
-    const checkpointer = createWorkflowCheckpointer({
-      store,
-      durability: "sync",
-      claimLeaseMs: 300_000,
-      maxCheckpoints: 100,
-    });
+  await withWorkflowCheckpointer("nightgate-dry-run-", async ({ store, checkpointer }) => {
     const workflow = createNightgateWorkflow(createDryRunServices());
     const run = await runNightgateWorkflow(workflow, { issueKey: "NIGHTGATE-DRY-RUN" }, {
       runId: "dry-run-test",
@@ -453,59 +491,16 @@ test("dry-run executes the real Omega workflow and stops short of candidate veri
     const persisted = await store.list();
     assert.equal(persisted.length, 1);
     assert.equal(persisted[0].run.status, "succeeded");
-  } finally {
-    store.close();
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
 });
 
 test("candidate without live SonarQube PR evidence remains unverified and cannot request approval", async () => {
-  const directory = await mkdtemp(path.join(os.tmpdir(), "nightgate-unverified-candidate-"));
-  const store = await SqliteWorkflowRunStore.open(path.join(directory, "state.sqlite"));
-  try {
-    const checkpointer = createWorkflowCheckpointer({
-      store,
-      durability: "sync",
-      claimLeaseMs: 300_000,
-      maxCheckpoints: 100,
-    });
-    const issue = {
+  await withWorkflowCheckpointer("nightgate-unverified-candidate-", async ({ store, checkpointer }) => {
+    const issue = makeFixtureIssue({
       key: "NO-PR-EVIDENCE-1",
-      rule: "fixture:rule",
-      severity: "MAJOR" as const,
-      component: "project:target-app/src/fixture.ts",
       message: "Candidate must remain unverified.",
-      state: "DISCOVERED" as const,
-      attempts: 0,
-      updatedAt: new Date().toISOString(),
-    };
-    const services: NightgateServices = {
-      async discover() {
-        return { issueKey: issue.key, issue };
-      },
-      async triage() {
-        return { accepted: true };
-      },
-      async patch() {
-        return {
-          patchCompleted: true,
-          receipt: {
-            valid: true,
-            status: "completed",
-            structuredStatus: "completed",
-            exitClassification: "success",
-            exitCode: 0,
-            sessionId: "fixture-session",
-            model: "fixture-model",
-            inputTokens: 1,
-            outputTokens: 1,
-            finalText: "OK",
-            stopReason: "end_turn",
-          },
-          scopeCheck: { passed: true },
-          worktreeRecovery: { status: "created", safeToContinue: true },
-        };
-      },
+    });
+    const services = makeMockServices(issue, {
       async localTests() {
         return {
           testsPassed: true,
@@ -523,7 +518,7 @@ test("candidate without live SonarQube PR evidence remains unverified and cannot
           sonarAnalysisReason: "No candidate PR was submitted for live analysis.",
         };
       },
-    };
+    });
 
     const run = await runNightgateWorkflow(
       createNightgateWorkflow(services),
@@ -541,22 +536,11 @@ test("candidate without live SonarQube PR evidence remains unverified and cannot
     assert.match(report, /candidate-sha/);
     assert.match(report, /10ms/);
     assert.match(report, /fixture test stdout/);
-  } finally {
-    store.close();
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
 });
 
 test("only passing tests and exact PR/Sonar commit evidence can request human approval", async () => {
-  const directory = await mkdtemp(path.join(os.tmpdir(), "nightgate-pr-approval-gate-"));
-  const store = await SqliteWorkflowRunStore.open(path.join(directory, "state.sqlite"));
-  try {
-    const checkpointer = createWorkflowCheckpointer({
-      store,
-      durability: "sync",
-      claimLeaseMs: 300_000,
-      maxCheckpoints: 100,
-    });
+  await withWorkflowCheckpointer("nightgate-pr-approval-gate-", async ({ checkpointer }) => {
     const candidateCommitSha = "a".repeat(40);
     const scenarios = [
       {
@@ -602,43 +586,11 @@ test("only passing tests and exact PR/Sonar commit evidence can request human ap
     ] as const;
 
     for (const scenario of scenarios) {
-      const issue = {
+      const issue = makeFixtureIssue({
         key: `PR-APPROVAL-${scenario.name}`,
-        rule: "fixture:rule",
-        severity: "MAJOR" as const,
-        component: "project:target-app/src/fixture.ts",
         message: "PR approval fixture.",
-        state: "DISCOVERED" as const,
-        attempts: 0,
-        updatedAt: new Date().toISOString(),
-      };
-      const services: NightgateServices = {
-        async discover() {
-          return { issueKey: issue.key, issue };
-        },
-        async triage() {
-          return { accepted: true };
-        },
-        async patch() {
-          return {
-            patchCompleted: true,
-            receipt: {
-              valid: true,
-              status: "completed",
-              structuredStatus: "completed",
-              exitClassification: "success",
-              exitCode: 0,
-              sessionId: "fixture-session",
-              model: "fixture-model",
-              inputTokens: 1,
-              outputTokens: 1,
-              finalText: "OK",
-              stopReason: "end_turn",
-            },
-            scopeCheck: { passed: true },
-            worktreeRecovery: { status: "created", safeToContinue: true },
-          };
-        },
+      });
+      const services = makeMockServices(issue, {
         async localTests() {
           return { testsPassed: scenario.testsPassed };
         },
@@ -674,7 +626,7 @@ test("only passing tests and exact PR/Sonar commit evidence can request human ap
             },
           };
         },
-      };
+      });
       const run = await runNightgateWorkflow(
         createNightgateWorkflow(services),
         { issueKey: issue.key },
@@ -694,8 +646,5 @@ test("only passing tests and exact PR/Sonar commit evidence can request human ap
         assert.equal(workflowData(run.output).candidateVerified, false, scenario.name);
       }
     }
-  } finally {
-    store.close();
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
 });

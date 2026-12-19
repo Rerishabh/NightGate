@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { accessSync, constants as fsConstants, statSync } from "node:fs";
 import { mkdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -93,8 +94,84 @@ export interface CandidateBranchPushResult {
 
 export type GitCommandRunner = (args: string[], cwd?: string) => Promise<string>;
 
+const WINDOWS_GIT_CANDIDATES = [
+  "C:\\Program Files\\Git\\cmd\\git.exe",
+  "C:\\Program Files\\Git\\bin\\git.exe",
+  "C:\\Program Files (x86)\\Git\\cmd\\git.exe",
+] as const;
+
+const POSIX_GIT_CANDIDATES = [
+  "/usr/bin/git",
+  "/usr/local/bin/git",
+  "/opt/homebrew/bin/git",
+  "/bin/git",
+] as const;
+
+export interface ResolveGitOptions {
+  readonly env?: NodeJS.ProcessEnv;
+  readonly platform?: NodeJS.Platform;
+  readonly candidates?: readonly string[];
+}
+
+let cachedFallbackGitExecutable: string | undefined;
+
+function isExecutableFile(candidate: string, platform: NodeJS.Platform): boolean {
+  if (!path.isAbsolute(candidate)) {
+    return false;
+  }
+  try {
+    if (!statSync(candidate).isFile()) {
+      return false;
+    }
+    if (platform !== "win32") {
+      accessSync(candidate, fsConstants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveGitExecutable(options: ResolveGitOptions = {}): string {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+
+  // Trust assumption: an operator setting GIT_BIN is responsible for pointing it to a
+  // trusted, non-user-writable Git executable; NightGate never falls back to PATH.
+  const override = env.GIT_BIN?.trim();
+  if (override !== undefined && override.length > 0) {
+    if (!isExecutableFile(override, platform)) {
+      throw new Error(
+        "GIT_BIN must be set to an absolute path to an existing, executable Git binary.",
+      );
+    }
+    return override;
+  }
+
+  const useCache = options.candidates === undefined && options.platform === undefined;
+  if (useCache && cachedFallbackGitExecutable !== undefined) {
+    return cachedFallbackGitExecutable;
+  }
+
+  const candidates =
+    options.candidates ?? (platform === "win32" ? WINDOWS_GIT_CANDIDATES : POSIX_GIT_CANDIDATES);
+  for (const candidate of candidates) {
+    if (isExecutableFile(candidate, platform)) {
+      if (useCache) {
+        cachedFallbackGitExecutable = candidate;
+      }
+      return candidate;
+    }
+  }
+
+  throw new Error(
+    "Unable to locate Git in standard installation directories. Set GIT_BIN to an absolute Git executable path.",
+  );
+}
+
 export async function runGit(args: string[], cwd?: string): Promise<string> {
-  const { stdout } = await execFileAsync("git", args, {
+  const gitBin = resolveGitExecutable();
+  const { stdout } = await execFileAsync(gitBin, args, {
     cwd,
     windowsHide: true,
     shell: false,
@@ -823,9 +900,10 @@ export function parsePorcelainStatus(status: string): ChangedPathRecord[] {
 }
 
 async function rawPorcelainStatus(cwd: string): Promise<string> {
+  const gitBin = resolveGitExecutable();
   return await new Promise((resolve, reject) => {
     const child = spawn(
-      "git",
+      gitBin,
       ["status", "--porcelain", "--untracked-files=all", "--renames", "-z"],
       { cwd, shell: false, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] },
     );

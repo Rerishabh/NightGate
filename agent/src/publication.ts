@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { mkdir, open, readFile } from "node:fs/promises";
 import path from "node:path";
-import type {
-  DraftPullRequestResult,
-  GitHubPullRequest,
+import {
+  existingPullRequestResult,
+  type DraftPullRequestResult,
+  type GitHubPullRequest,
 } from "./github.ts";
 import { sanitizeDiagnosticText } from "./worker.ts";
 
@@ -261,34 +262,10 @@ function classifyExistingPullRequest(
       reason: "Existing pull request branch or base does not match the candidate request.",
     };
   }
-  if (pullRequest.headSha !== candidateCommitSha) {
-    return {
-      status: "sha_mismatch",
-      pullRequestNumber: pullRequest.number,
-      pullRequestUrl: pullRequest.url,
-      pullRequestHeadSha: pullRequest.headSha,
-      pullRequestDraft: pullRequest.draft,
-      reason: "Existing pull request head SHA does not match the candidate commit SHA.",
-    };
-  }
-  if (!pullRequest.draft) {
-    return {
-      status: "not_draft",
-      pullRequestNumber: pullRequest.number,
-      pullRequestUrl: pullRequest.url,
-      pullRequestHeadSha: pullRequest.headSha,
-      pullRequestDraft: false,
-      reason: "Existing pull request is not a draft; refusing to reuse it.",
-    };
-  }
-  return {
-    status: "reused",
-    pullRequestNumber: pullRequest.number,
-    pullRequestUrl: pullRequest.url,
-    pullRequestHeadSha: pullRequest.headSha,
-    pullRequestDraft: true,
-    reason: "Reconciled the exact open draft pull request and candidate SHA.",
-  };
+  return existingPullRequestResult(pullRequest, candidateCommitSha, {
+    notDraftReason: "Existing pull request is not a draft; refusing to reuse it.",
+    reusedReason: "Reconciled the exact open draft pull request and candidate SHA.",
+  });
 }
 
 export async function reconcileDraftPullRequest(

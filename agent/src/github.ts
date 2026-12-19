@@ -172,9 +172,13 @@ export async function findOpenPullRequest(
   return pullRequest;
 }
 
-function existingPullRequestResult(
+export function existingPullRequestResult(
   pullRequest: GitHubPullRequest,
   candidateCommitSha: string,
+  reasons?: {
+    readonly notDraftReason?: string;
+    readonly reusedReason?: string;
+  },
 ): DraftPullRequestResult {
   if (pullRequest.headSha !== candidateCommitSha) {
     return {
@@ -193,7 +197,9 @@ function existingPullRequestResult(
       pullRequestUrl: pullRequest.url,
       pullRequestHeadSha: pullRequest.headSha,
       pullRequestDraft: false,
-      reason: "Existing pull request matches the candidate SHA but is not a draft; refusing to reuse it.",
+      reason:
+        reasons?.notDraftReason ??
+        "Existing pull request matches the candidate SHA but is not a draft; refusing to reuse it.",
     };
   }
   return {
@@ -202,7 +208,9 @@ function existingPullRequestResult(
     pullRequestUrl: pullRequest.url,
     pullRequestHeadSha: pullRequest.headSha,
     pullRequestDraft: true,
-    reason: "Reused the existing open draft pull request with the exact candidate SHA.",
+    reason:
+      reasons?.reusedReason ??
+      "Reused the existing open draft pull request with the exact candidate SHA.",
   };
 }
 
