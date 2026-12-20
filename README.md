@@ -1,5 +1,13 @@
 # NightGate
 
+![Node.js](https://img.shields.io/badge/Node.js-24%2B-339933?logo=node.js&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)
+![SQLite](https://img.shields.io/badge/SQLite-node%3Asqlite-003B57?logo=sqlite&logoColor=white)
+![Omega](https://img.shields.io/badge/Omega-Orchestration-6E40C9)
+![Tirion](https://img.shields.io/badge/Tirion-Code_Remediation-0A7EA4)
+![SonarQube Cloud](https://img.shields.io/badge/SonarQube_Cloud-Verification-4E9BCD?logo=sonarcloud&logoColor=white)
+![GitHub](https://img.shields.io/badge/GitHub-Draft_PRs-181717?logo=github&logoColor=white)
+
 Autonomous AI-powered tech-debt remediation crew built for the **WeMakeDevs Night Shift** hackathon using **Omega**, **Tirion**, and **SonarQube Cloud**.
 
 ## Project overview
@@ -101,6 +109,52 @@ To validate abrupt process termination without risking the primary repository or
 ## Original PR #3 base-branch synchronization lesson
 
 During the initial live run for PR #3 (`AaKJlNJNzAHrD9iM7Pwh`, candidate `fa6340041001580f574dfcd87b96b57b05b30adf`), NightGate's automated run initially recorded `UNVERIFIED` / `QUALITY_GATE_FAILED` (`ERROR`, 12.5% new-code duplication at `2026-12-18T19:59:35+0000`) because local `main` contained commit `1975b78` before it had been pushed to `origin/main`. After synchronizing `origin/main` to `1975b78`, a fresh independent SonarQube Cloud analysis passed (`OK`, `0.0%` new-code duplication, `2026-12-18T20:15:23+0000`, green GitHub check 1/1). That later passing result was verified independently outside the original automated run.
+
+## Project structure
+
+```text
+NightGate/
+├── agent/
+│   ├── src/
+│   │   ├── checkpoint.ts       # Checkpoint inspection helpers
+│   │   ├── github.ts           # GitHub REST client for draft PR lookup/creation
+│   │   ├── index.ts            # CLI entry point, config validation, endurance loop
+│   │   ├── nightgate.ts        # Omega workflow definition, lock, JSONL event logger
+│   │   ├── publication.ts      # Durable push and draft-PR intent/status journal
+│   │   ├── report.ts           # Markdown morning-report generator
+│   │   ├── sonar.ts            # SonarQube Cloud issue discovery & PR verification
+│   │   ├── types.ts            # Shared domain types
+│   │   └── worker.ts           # Isolated worktrees, Tirion runner, local tests, Git
+│   ├── tests/
+│   │   ├── config.test.ts      # Environment & CLI validation tests
+│   │   ├── endurance.test.ts   # Endurance loop, lock, and signal-shutdown tests
+│   │   ├── github.test.ts      # Draft PR creation/reuse & error redaction tests
+│   │   ├── publication.test.ts # Push/PR journal recovery tests
+│   │   ├── recovery.test.ts    # Omega SQLite checkpoint & approval recovery tests
+│   │   ├── sonar.test.ts       # SonarQube pagination & exact-SHA verification tests
+│   │   ├── worker.test.ts      # Worktree, scope, Tirion receipt, and Git tests
+│   │   └── workflow.test.ts    # Workflow gating, PR preflight, and reporting tests
+│   ├── package.json
+│   ├── package-lock.json
+│   └── tsconfig.json
+├── target-app/
+│   ├── src/
+│   │   ├── orders.ts           # Sample order lifecycle & remediation fixtures
+│   │   ├── pricing.ts          # Sample pricing logic & remediation fixtures
+│   │   └── utils.ts            # Sample formatting/parsing helpers & fixtures
+│   ├── tests/
+│   │   └── orders.test.ts      # Target application unit tests
+│   └── package.json
+├── docs/
+│   └── recovery-evidence.md    # Verified Attempt 4 pull-the-plug recovery evidence
+├── .env.example                # Non-secret environment template
+├── ARCHITECTURE.md             # System architecture notes
+├── package.json                # Root scripts (nightgate, nightgate:endurance, test, check)
+├── README.md
+└── sonar-project.properties    # SonarQube Cloud project & source configuration
+```
+
+Note: `.nightgate/` (SQLite state, `runner.lock`, and isolated issue worktrees) and `runs/` (JSONL execution logs, publication journals, and `morning-report.md`) are local, gitignored runtime directories.
 
 ## Installation and configuration
 
