@@ -67,7 +67,7 @@ NightGate completed a continuous 6-hour bounded endurance session (`npm run nigh
 - **Exit reason:** `deadline_reached`
 - **Cycles:** `71` total (`71` completed, `0` failed)
 - **Aggregate counts:** `355` discovered, `3` processed, `344` skipped
-- **Evidence files:** [runs/endurance-37680546-e9c9-4526-8807-7a22b15f3552.jsonl](runs/endurance-37680546-e9c9-4526-8807-7a22b15f3552.jsonl) and [runs/morning-report.md](runs/morning-report.md)
+- **Evidence files:** ``runs/endurance-37680546-e9c9-4526-8807-7a22b15f3552.jsonl`` and ``runs/morning-report.md``
 
 ### Newly created & verified draft PRs (#5–#7)
 
@@ -86,7 +86,7 @@ Existing draft PRs #3 and #4 were **not** recreated, modified, or duplicated dur
 - **PR #3 (`AaKJlNJNzAHrD9iM7Pwh`, SHA `fa6340041001580f574dfcd87b96b57b05b30adf`):** Open draft PR from the earlier prototype run; detected by NightGate's open-PR preflight guard and skipped before worktree creation or Tirion execution.
 - **PR #4 (`AaKK87L3Pz3OZibHwEpG`, SHA `3b027138f770338dfe3c9a5b8d8629fd6bb49dcc`):** Open draft PR (`5/5` tests passed, SonarQube Quality Gate `OK`, `VERIFIED`) already persisted in SQLite as `waiting` for human approval; skipped on every cycle (`APPROVAL_PENDING`).
 
-All five open draft PRs (**#3–#7**) remain unmerged and require human review. Note that [runs/morning-report.md](runs/morning-report.md) lists **4** independently verified candidates (`AaKK87L3Pz3OZibHwEpG` / PR #4 plus new PRs #5–#7) because those four are persisted in the active `.nightgate/nightgate.sqlite` database; PR #3 is excluded from that table because it was created prior to the current SQLite session and protected via preflight skip.
+All five open draft PRs (**#3–#7**) remain unmerged and require human review. Note that ``runs/morning-report.md`` lists **4** independently verified candidates (`AaKK87L3Pz3OZibHwEpG` / PR #4 plus new PRs #5–#7) because those four are persisted in the active `.nightgate/nightgate.sqlite` database; PR #3 is excluded from that table because it was created prior to the current SQLite session and protected via preflight skip.
 
 ## Crash-recovery rehearsal (disposable clone)
 
